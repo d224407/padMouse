@@ -741,7 +741,8 @@ class MouseService : Service() {
 
         isRunning = true
         appliedInputMode = InputMode.UHID
-        MouseService.setGameModeState(false)
+        // 本地映射刚按鼠标模式启动；以 UserService 的真实状态回填，避免 UI 残留游戏模式。
+        syncGameModeFromService()
         MouseRuntime.mapperConfig = config
         MouseRuntime.mappingRunning = true
         MouseRuntime.setStage(RunStage.RUNNING)
@@ -774,11 +775,26 @@ class MouseService : Service() {
         if (cursorView != null) startEngineFlow()
     }
 
+    /** 用 UserService 的真实模式回填 inGameMode，避免 UI 与本地映射状态不一致。 */
+    private fun syncGameModeFromService() {
+        if (inputMode != InputMode.UHID || !serviceManager.isReady) return
+        val binder = uhidBinder() ?: return
+        val gameMode = runCatching { binder.isGameMode() }.getOrDefault(false)
+        val changed = inGameMode != gameMode
+        inGameMode = gameMode
+        MouseService.setGameModeState(gameMode)
+        if (changed) {
+            Log.i(TAG, "游戏模式同步为 " + gameMode)
+            MouseRuntime.notifyChanged()
+        }
+    }
+
     /** 进程/服务重建后，把 UserService 里仍在运行的本地映射同步到 UI 状态。 */
     private fun syncLocalMappingRunningState() {
         if (inputMode != InputMode.UHID || !serviceManager.isReady) return
         if (!::mapper.isInitialized) return
         val binder = uhidBinder() ?: return
+        syncGameModeFromService()
         val running = runCatching { binder.isLocalMappingRunning() }.getOrDefault(false)
         Log.i(TAG, "UHID 本地映射状态同步: running=" + running)
         if (!running) return
@@ -886,6 +902,12 @@ class MouseService : Service() {
             config.systemBindings.entries.joinToString(",") {
                 it.key.name + ":" + it.value.code + ":" + it.value.direction + ":" + it.value.chordCode
             }
+        )
+        // 模式切换热键单独下发：UserService 在本地长按检测，不经过 Mapper。
+        put(
+            "modeToggle",
+            modeToggleBinding.code.toString() + ":" +
+                modeToggleBinding.direction + ":" + modeToggleBinding.chordCode
         )
         return parts.joinToString(";")
     }

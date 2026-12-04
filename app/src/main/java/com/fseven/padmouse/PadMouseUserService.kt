@@ -162,6 +162,14 @@ class PadMouseUserService : IPadMouse.Stub() {
     private var localScreenH = 0
     private var localConfigRaw: String? = null
 
+    /** 模式切换热键：App 通过配置串 modeToggle 下发；缺失时 BTN_THUMBL 单键兜底。 */
+    @Volatile
+    private var modeToggleBinding: ActionBinding = ActionBinding(DefaultBindings.BTN_THUMBL)
+    /** 模式切换长按计时（在 localMappingHandler 上执行，与 Mapper 同线程）。 */
+    private val modeToggleRunnable = Runnable { toggleMouseModeLocal() }
+    /** 最近一次 createUhidMouse 传入的副屏 uniq；离开游戏模式时按此重建。 */
+    private var lastUhidUniq = ""
+
     /** 直接调用本类注入方法的 Mapper 注入器；全部在当前进程内完成。 */
     private inner class LocalInjector : Mapper.Injector {
         override fun tap(x: Float, y: Float) = this@PadMouseUserService.tap(x, y)
@@ -193,6 +201,8 @@ class PadMouseUserService : IPadMouse.Stub() {
     private inner class LocalGamepadListener : IGamepadListener.Stub() {
         override fun onEvent(type: Int, code: Int, value: Int) {
             if (type != EV_KEY) return
+            // 模式切换热键优先消费：游戏模式下映射已停，仍要靠它切回鼠标模式。
+            if (handleModeToggleKey(code, value)) return
             localMapper?.onKey(code, value)
         }
 
@@ -265,6 +275,9 @@ class PadMouseUserService : IPadMouse.Stub() {
         val handler = localMappingHandler
         val thread = localMappingThread
         val wasRunning = localMappingRunning
+
+        // 映射停止后不再响应长按计时，避免回调落在已退出的线程上。
+        localMappingHandler?.removeCallbacks(modeToggleRunnable)
 
         localMapper = null
         localMappingHandler = null
@@ -425,6 +438,10 @@ class PadMouseUserService : IPadMouse.Stub() {
                 "buttonBindings" -> config.copy(buttonBindings = decodeButtonBindings(value))
                 "axisBindings" -> config.copy(axisBindings = decodeAxisBindings(value))
                 "systemBindings" -> config.copy(systemBindings = decodeSystemBindings(value))
+                "modeToggle" -> {
+                    parseModeToggleBinding(value)?.let { modeToggleBinding = it }
+                    config
+                }
                 else -> config
             }
         }
@@ -455,6 +472,16 @@ class PadMouseUserService : IPadMouse.Stub() {
             result[code] = action
         }
         return result
+    }
+
+    /** 解析 modeToggle=<code>:<direction>:<chordCode>；格式不对时返回 null。 */
+    private fun parseModeToggleBinding(value: String): ActionBinding? {
+        val pieces = value.split(':')
+        if (pieces.size != 3) return null
+        val code = pieces[0].toIntOrNull() ?: return null
+        val direction = pieces[1].toIntOrNull() ?: return null
+        val chordCode = pieces[2].toIntOrNull() ?: 0
+        return ActionBinding(code, direction, chordCode)
     }
 
     private fun decodeSystemBindings(value: String): Map<SystemAction, ActionBinding> {
@@ -681,9 +708,67 @@ class PadMouseUserService : IPadMouse.Stub() {
 
     override fun isGameMode(): Boolean = synchronized(gamepadLock) { !mouseMode }
 
+    // ---------------------------------------------------------------- 本地模式切换（热键下沉）
+
+    /**
+     * 模式切换热键：命中绑定且按下时开始 800ms 长按计时，松开取消（短按不动作）。
+     * 返回 true 表示事件已被消费，不再喂给 Mapper，避免同时触发按键动作。
+     */
+    private fun handleModeToggleKey(code: Int, value: Int): Boolean {
+        val binding = modeToggleBinding
+        if (!binding.matchesKey(code)) return false
+        val handler = localMappingHandler ?: return false
+        when (value) {
+            1 -> {
+                handler.removeCallbacks(modeToggleRunnable)
+                handler.postDelayed(modeToggleRunnable, SettingsRepository.MODE_TOGGLE_LONG_PRESS_MS)
+            }
+
+            0 -> handler.removeCallbacks(modeToggleRunnable)
+        }
+        return true
+    }
+
+    private fun toggleMouseModeLocal() {
+        val gameMode = synchronized(gamepadLock) { !mouseMode }
+        if (gameMode) leaveGameModeLocal() else enterGameModeLocal()
+    }
+
+    /** 鼠标 → 游戏：停映射、只 ungrab（fd 保留）、销毁虚拟鼠标，手柄立刻还给游戏。 */
+    private fun enterGameModeLocal() {
+        if (synchronized(gamepadLock) { !mouseMode }) return
+        val mapper = localMapper ?: return
+        mapper.stop()
+        setMouseMode(false)
+        destroyUhidMouse()
+        Log.i(LOCAL_TAG, "进入游戏模式 pid=${Process.myPid()}")
+        rumble(MODE_TOGGLE_RUMBLE_MS, MODE_TOGGLE_RUMBLE_STRENGTH)
+    }
+
+    /** 游戏 → 鼠标：按最近的 uniq 重建 UHID，重新抓取并恢复映射。 */
+    private fun leaveGameModeLocal() {
+        if (synchronized(gamepadLock) { mouseMode }) return
+        val mapper = localMapper ?: return
+        val uhidStatus = createUhidMouse(lastUhidUniq)
+        val uhidOk = uhidStatus.startsWith("active=true")
+        if (!uhidOk) Log.w(LOCAL_TAG, "离开游戏模式重建 UHID 失败: $uhidStatus")
+        setMouseMode(true)
+        val (width, height) = if (localScreenW > 0 && localScreenH > 0) {
+            localScreenW to localScreenH
+        } else {
+            primaryDisplaySize()
+        }
+        localScreenW = width
+        localScreenH = height
+        mapper.start(width.coerceAtLeast(1), height.coerceAtLeast(1))
+        Log.i(LOCAL_TAG, "离开游戏模式 pid=${Process.myPid()} uhid=$uhidOk")
+        rumble(MODE_TOGGLE_RUMBLE_MS, MODE_TOGGLE_RUMBLE_STRENGTH)
+    }
+
     // ---------------------------------------------------------------- M12 UHID 虚拟鼠标
 
     override fun createUhidMouse(uniq: String): String = synchronized(uhidLock) {
+        lastUhidUniq = uniq
         destroyLocked()
         // 主屏设备必须用主屏自己的 uniqueId，不能用空串：
         // 空 uniq 在系统里表示「未指定」，会关联到最近的活动显示（往往是副屏），
@@ -1108,5 +1193,11 @@ class PadMouseUserService : IPadMouse.Stub() {
 
         /** Linux input-event-codes：EV_KEY。 */
         private const val EV_KEY = 1
+
+        /** 模式切换震动反馈时长（卡要求 120ms）。 */
+        private const val MODE_TOGGLE_RUMBLE_MS = 120
+
+        /** 震动强度（uint16 的 strong/weak magnitude）。 */
+        private const val MODE_TOGGLE_RUMBLE_STRENGTH = 0x8000
     }
 }
