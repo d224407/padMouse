@@ -164,6 +164,20 @@ class MouseService : Service() {
     /** 已应用的后端；避免每次推手感配置都重复创建 /dev/uhid 设备。 */
     private var appliedInputMode: InputMode? = null
 
+    // ---------------------------------------------------------------- 卡3：UHID 本地映射
+
+    /** UserService 进程内的本地映射是否由本服务实例启动（停止时据此清理）。 */
+    private var localMappingRequested = false
+
+    /** 已下发启动、正在等待 UserService 就绪。 */
+    private var localMappingStartPending = false
+
+    /** UHID 模式下 startForegroundService 契约只处理一次（不常驻前台）。 */
+    private var foregroundContractSatisfied = false
+
+    /** 用户主动停止（ACTION_STOP），onDestroy 时据此不保留本地映射。 */
+    private var stopRequestedExplicitly = false
+
     // ---------------------------------------------------------------- M10 独占 / 模式
 
     /** 游戏模式：设备已交还系统，不抓取、不映射、不注入。 */
@@ -423,10 +437,27 @@ class MouseService : Service() {
         pendingConfig = null
         mapper = Mapper(mapperInjector, config, mapperListener)
         MouseRuntime.mapperConfig = mapper.configSnapshot
+
+        // 状态同步：进程/服务重建时，UserService 里的本地映射可能还在跑（app 被杀后仍存活），
+        // 不能把 UI 初始化成「未启动」。
+        syncLocalMappingRunningState()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        val action = intent?.action
+        val mode = settingsRepository.loadInputMode()
+        inputMode = mode
+
+        // UHID：映射与手柄读取都在 UserService（shell uid）进程内闭环，App 侧不再需要常驻前台服务。
+        if (mode == InputMode.UHID) return onStartCommandUhid(action)
+
+        // 触摸模式（含从 UHID 切回）：保持原有前台服务 + 悬浮窗 + App 侧映射链路。
+        if (localMappingRequested || localMappingStartPending) {
+            // 先停掉 UserService 里的本地映射，避免两侧同时抓手柄/同时注入。
+            stopLocalMappingInternal()
+        }
+
+        when (action) {
             ACTION_STOP -> {
                 stopEverything()
                 return START_NOT_STICKY
@@ -449,9 +480,12 @@ class MouseService : Service() {
             }
 
             ACTION_UPDATE_INPUT_MODE -> {
-                // 输入后端切换：UHID 需要创建/销毁 /dev/uhid 设备，触摸模式恢复自绘光标。
-                if (cursorView != null) applyInputBackend(settingsRepository.loadInputMode(), force = true)
-                return START_NOT_STICKY
+                // 触摸模式内部切换输入后端：只重建 /dev/uhid 设备与自绘光标。
+                // 从 UHID 切回触摸时 cursorView 为空，落到下方完整启动链路。
+                if (cursorView != null) {
+                    applyInputBackend(settingsRepository.loadInputMode(), force = true)
+                    return START_NOT_STICKY
+                }
             }
 
             ACTION_UPDATE -> {
@@ -476,6 +510,64 @@ class MouseService : Service() {
         return START_NOT_STICKY
     }
 
+    /**
+     * UHID 模式的启动/停止/热更入口。
+     *
+     * 映射与手柄读取都在 UserService 进程内完成，本服务只负责：下发配置、创建 UHID 设备、
+     * 在失败时回退旧链路（前台服务 + 通知）。
+     */
+    private fun onStartCommandUhid(action: String?): Int {
+        if (action == ACTION_START && !foregroundContractSatisfied) {
+            satisfyForegroundStartContract()
+        }
+
+        when (action) {
+            ACTION_STOP -> {
+                stopRequestedExplicitly = true
+                stopEverything()
+                return START_NOT_STICKY
+            }
+
+            ACTION_UPDATE_CONFIG -> {
+                reloadMapperConfig()
+                return START_STICKY
+            }
+
+            ACTION_UPDATE_EXCLUSIVE -> {
+                applyLocalExclusiveSetting()
+                return START_STICKY
+            }
+
+            ACTION_UPDATE_VIBRATION -> {
+                vibrationSettings = loadVibrationSettings(this)
+                return START_STICKY
+            }
+
+            ACTION_UPDATE_INPUT_MODE -> {
+                // 触摸 → UHID：清掉旧链路的前台通知与自绘光标，再启本地映射。
+                stopLegacyEngineForLocalMode()
+                startLocalMappingFlow()
+                return START_STICKY
+            }
+
+            ACTION_UPDATE -> {
+                // UHID 没有自绘光标，外观参数无需处理；保持本地映射运行。
+                return START_STICKY
+            }
+        }
+
+        // 已在运行（进程/服务重建后再次进入，或系统粘性重启）：幂等同步，不重建映射与 UHID 设备。
+        if (localMappingRequested) {
+            if (::mapper.isInitialized) pushLocalMappingConfig(mapper.configSnapshot)
+            MouseRuntime.setStage(RunStage.RUNNING)
+            return START_STICKY
+        }
+
+        stopLegacyEngineForLocalMode()
+        startLocalMappingFlow()
+        return START_STICKY
+    }
+
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -487,19 +579,31 @@ class MouseService : Service() {
     }
 
     override fun onDestroy() {
-        // 先停引擎再清 Handler，保证 stop() 的收尾（松键/抬笔）有机会执行。
-        stopMappingEngine()
+        // UHID 本地映射运行在 UserService 进程里：
+        // - 用户主动停止（点停止 / ACTION_STOP，此时界面在前台）→ 真正停掉映射；
+        // - App 服务被系统回收（划掉最近任务、后台服务限额）→ 保留映射，手柄继续可用。
+        val keepLocalMapping = inputMode == InputMode.UHID && localMappingRequested &&
+            !stopRequestedExplicitly && !MouseRuntime.appForeground
+
+        if (keepLocalMapping) {
+            Log.i(TAG, "UHID：App 服务退出，本地映射保留在 UserService 继续运行")
+        } else {
+            if (localMappingRequested) stopLocalMappingInternal()
+            // 先停引擎再清 Handler，保证 stop() 的收尾（松键/抬笔）有机会执行。
+            stopMappingEngine()
+            MouseRuntime.resetRunningState()
+            MouseRuntime.setStage(RunStage.IDLE)
+            isRunning = false
+        }
+
         handler.removeCallbacksAndMessages(null)
         removeOverlay()
-        MouseRuntime.resetRunningState()
-        MouseRuntime.setStage(RunStage.IDLE)
         MouseRuntime.userServiceState = UserServiceState.DISCONNECTED
         serviceManager.removeListener(userServiceStateListener)
         // 服务停止时解绑；daemon 进程保留，下次启动复用同一个 :input。
         MouseRuntime.releaseManager()
         injectExecutor.shutdownNow()
         instance = null
-        isRunning = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -543,9 +647,254 @@ class MouseService : Service() {
         }, ENGINE_RETRY_MS)
     }
 
+
+    // ---------------------------------------------------------------- UHID 本地映射（卡3）
+
+    /**
+     * 启动 UserService 进程内的本地映射。
+     *
+     * 失败（UserService 连不上 / startLocalMapping 未生效 / UHID 设备建不起来）时回退旧链路，
+     * 保证功能不丢：至少还有前台服务 + 通知 + 触摸注入。
+     */
+    private fun startLocalMappingFlow() {
+        localMappingStartPending = true
+        engineStartAttempts = 0
+        MouseRuntime.setStage(RunStage.BINDING_SHIZUKU)
+        serviceManager.start()
+        tryStartLocalMapping()
+    }
+
+    private fun tryStartLocalMapping() {
+        if (inputMode != InputMode.UHID || !localMappingStartPending) return
+        if (serviceManager.isReady) {
+            startLocalMappingEngine()
+            return
+        }
+
+        MouseRuntime.setStage(RunStage.BINDING_SHIZUKU)
+        if (engineStartAttempts >= MAX_ENGINE_START_ATTEMPTS) {
+            localMappingStartPending = false
+            MouseRuntime.setStage(
+                RunStage.FAILED,
+                getString(R.string.run_detail_shizuku_unavailable)
+            )
+            fallbackToLegacyEngine("UserService 连接超时")
+            return
+        }
+        engineStartAttempts++
+        serviceManager.bindNow()
+        handler.postDelayed({
+            if (inputMode == InputMode.UHID && localMappingStartPending && !serviceManager.isReady) {
+                tryStartLocalMapping()
+            }
+        }, ENGINE_RETRY_MS)
+    }
+
+    private fun startLocalMappingEngine() {
+        if (!serviceManager.isReady) return
+        localMappingStartPending = false
+
+        // 读取器参数（独占 / 鼠标模式 / 原生库路径）仍由 App 下发；
+        // 读手柄、映射、注入全部在 UserService 里完成，事件不再经 Binder 回 App。
+        runCatching {
+            serviceManager.setNativeLibPaths(
+                applicationInfo.nativeLibraryDir ?: "",
+                codeCacheDir.absolutePath,
+                applicationInfo.sourceDir ?: ""
+            )
+            serviceManager.setExclusiveMode(settingsRepository.loadExclusiveMode())
+            serviceManager.setMouseMode(true)
+        }.onFailure { Log.w(TAG, "本地映射参数下发失败", it) }
+
+        // UHID 虚拟鼠标设备由 App 调 UserService 创建（与旧链路同一入口），
+        // 设备常驻 shell 进程，App 退出后依然存在。
+        appliedInputMode = null
+        applyInputBackend(InputMode.UHID, force = true)
+        if (effectiveInputMode != InputMode.UHID) {
+            Log.w(TAG, "UHID 设备未就绪（" + MouseService.uhidStatus + "），回退旧链路")
+            fallbackToLegacyEngine("UHID 设备创建失败")
+            return
+        }
+
+        refreshScreenBounds()
+        val config = if (::mapper.isInitialized) mapper.configSnapshot else currentConfig()
+        val configRaw = encodeMapperConfig(config)
+        val binder = uhidBinder()
+        if (binder == null) {
+            Log.w(TAG, "UserService Binder 不可用，回退旧链路")
+            fallbackToLegacyEngine("UserService Binder 不可用")
+            return
+        }
+        val started = runCatching {
+            localMappingRequested = true
+            // 屏幕尺寸拿不到时传 0，由 UserService 用 shell 权限读取主屏。
+            binder.startLocalMapping(configRaw, screenWidth, screenHeight)
+            binder.isLocalMappingRunning()
+        }.getOrDefault(false)
+
+        if (!started) {
+            val status = runCatching { binder.localMappingStatus() }.getOrNull()
+            Log.w(TAG, "startLocalMapping 未生效，回退旧链路（前台服务 + 通知）: " + status)
+            fallbackToLegacyEngine("本地映射启动失败")
+            return
+        }
+
+        isRunning = true
+        appliedInputMode = InputMode.UHID
+        MouseService.setGameModeState(false)
+        MouseRuntime.mapperConfig = config
+        MouseRuntime.mappingRunning = true
+        MouseRuntime.setStage(RunStage.RUNNING)
+        MouseRuntime.notifyChanged()
+        handler.removeCallbacks(exclusiveStatusPoller)
+        handler.postDelayed(exclusiveStatusPoller, EXCLUSIVE_POLL_MS)
+        refreshHapticsStatus()
+        Log.i(
+            TAG,
+            "UHID 本地映射已启动: " +
+                runCatching { binder.localMappingStatus() }.getOrDefault("")
+        )
+    }
+
+    /** 本地映射兜底：回到旧链路（前台服务 + 通知 + 自绘光标/触摸注入）。 */
+    private fun fallbackToLegacyEngine(reason: String) {
+        Log.w(TAG, "UHID 本地映射不可用，回退旧链路: " + reason)
+        localMappingStartPending = false
+        if (localMappingRequested) {
+            uhidBinder()?.let { binder -> runCatching { binder.stopLocalMapping() } }
+            localMappingRequested = false
+        }
+        ensureForeground()
+        runPermissionSelfCheck()
+        showCursor(
+            settingsRepository.loadCursorSizeDp(),
+            settingsRepository.loadCursorColor(),
+            settingsRepository.loadCursorIdleSeconds() * 1000L
+        )
+        if (cursorView != null) startEngineFlow()
+    }
+
+    /** 进程/服务重建后，把 UserService 里仍在运行的本地映射同步到 UI 状态。 */
+    private fun syncLocalMappingRunningState() {
+        if (inputMode != InputMode.UHID || !serviceManager.isReady) return
+        if (!::mapper.isInitialized) return
+        val binder = uhidBinder() ?: return
+        val running = runCatching { binder.isLocalMappingRunning() }.getOrDefault(false)
+        Log.i(TAG, "UHID 本地映射状态同步: running=" + running)
+        if (!running) return
+        localMappingRequested = true
+        isRunning = true
+        MouseRuntime.mappingRunning = true
+        MouseRuntime.mapperConfig = mapper.configSnapshot
+        MouseRuntime.setStage(RunStage.RUNNING)
+        handler.removeCallbacks(exclusiveStatusPoller)
+        handler.postDelayed(exclusiveStatusPoller, EXCLUSIVE_POLL_MS)
+        MouseRuntime.notifyChanged()
+    }
+
+    /** 配置热更：只更新 UserService 里的 Mapper，不重建 /dev/uhid 设备与线程。 */
+    private fun pushLocalMappingConfig(config: MapperConfig) {
+        if (inputMode != InputMode.UHID || !localMappingRequested || !serviceManager.isReady) return
+        val binder = uhidBinder() ?: return
+        runCatching { binder.updateLocalMappingConfig(encodeMapperConfig(config)) }
+            .onFailure { Log.w(TAG, "本地映射配置热更失败", it) }
+    }
+
+    private fun applyLocalExclusiveSetting() {
+        modeToggleBinding = settingsRepository.loadModeToggleBinding()
+        if (!serviceManager.isReady || !localMappingRequested) return
+        runCatching { serviceManager.setExclusiveMode(settingsRepository.loadExclusiveMode()) }
+            .onFailure { Log.w(TAG, "本地映射独占配置下发失败", it) }
+        refreshExclusiveStatus()
+    }
+
+    /** 停止本地映射（幂等）：停 Mapper/读取器并销毁 UHID 设备。 */
+    private fun stopLocalMappingInternal() {
+        localMappingStartPending = false
+        if (!localMappingRequested) return
+        localMappingRequested = false
+        val binder = uhidBinder()
+        if (binder != null) {
+            runCatching { binder.stopLocalMapping() }
+                .onFailure { Log.w(TAG, "停止本地映射失败", it) }
+        }
+        destroyUhidDevice()
+        appliedInputMode = null
+        MouseService.setUhidState(false, "")
+        MouseService.setGameModeState(false)
+        isRunning = false
+    }
+
+    /** 触摸 → UHID：清掉旧链路的前台通知与自绘光标（手柄读取会由本地映射接管）。 */
+    private fun stopLegacyEngineForLocalMode() {
+        if (!::mapper.isInitialized) return
+        if (mapper.isRunning) mapper.stop()
+        stopMappingEngine()
+        removeOverlay()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+    }
+
+    /**
+     * 满足 startForegroundService 契约。
+     *
+     * MainActivity 目前统一用 startForegroundService 启动本服务，系统要求 5 秒内调用
+     * startForeground，否则判定 ANR 并强杀进程。UHID 模式不保留通知，这里先借前台
+     * 身份完成契约，随后立刻撤销，通知不会驻留（触摸模式仍由 ensureForeground 常驻）。
+     */
+    private fun satisfyForegroundStartContract() {
+        if (foregroundContractSatisfied) return
+        foregroundContractSatisfied = true
+        runCatching {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }.onFailure { Log.w(TAG, "UHID 前台启动契约处理失败", it) }
+    }
+
+    /** 编码 MapperConfig 为 UserService 的 k=v;... 格式；解码只有 UserService 一处实现。 */
+    private fun encodeMapperConfig(config: MapperConfig): String {
+        val parts = ArrayList<String>()
+        fun put(key: String, value: Any) {
+            parts.add(key + "=" + value)
+        }
+        put("deadzone", config.deadzone)
+        put("speedPxPerSec", config.speedPxPerSec)
+        put("exponent", config.exponent)
+        put("longPressMs", config.longPressMs)
+        put("triggerThreshold", config.triggerThreshold)
+        put("scrollNotchesPerSecond", config.scrollNotchesPerSecond)
+        put("moveAxisX", config.moveAxisX)
+        put("moveAxisY", config.moveAxisY)
+        put("scrollAxisX", config.scrollAxisX)
+        put("scrollAxisY", config.scrollAxisY)
+        put("systemDebounceMs", config.systemDebounceMs)
+        put("chordGraceMs", config.chordGraceMs)
+        put(
+            "buttonBindings",
+            config.buttonBindings.entries.joinToString(",") { it.key.toString() + ":" + it.value.name }
+        )
+        put(
+            "axisBindings",
+            config.axisBindings.entries.joinToString(",") { it.key.toString() + ":" + it.value.name }
+        )
+        put(
+            "systemBindings",
+            config.systemBindings.entries.joinToString(",") {
+                it.key.name + ":" + it.value.code + ":" + it.value.direction + ":" + it.value.chordCode
+            }
+        )
+        return parts.joinToString(";")
+    }
+
     /** UserService 就绪后注册手柄监听并启动映射；重复调用安全。 */
     private fun startMappingEngine() {
         if (cursorView == null || !serviceManager.isReady) return
+        // UHID 本地映射由 UserService 驱动，App 侧不再重复注册 listener / 启动 Mapper。
+        if (inputMode == InputMode.UHID && localMappingRequested) return
 
         MouseRuntime.setStage(RunStage.READING_GAMEPAD)
         // 每次启动都从鼠标模式开始：设备重新抓取。
@@ -640,10 +989,27 @@ class MouseService : Service() {
         MouseRuntime.userServiceState = state
         when (state) {
             UserServiceState.READY -> {
-                if (cursorView != null) startMappingEngine()
+                if (inputMode == InputMode.UHID) {
+                    if (localMappingStartPending) {
+                        startLocalMappingEngine()
+                    } else {
+                        // 重连/重启后对齐状态，并把当前手感配置补推给 UserService。
+                        syncLocalMappingRunningState()
+                        if (localMappingRequested) pushLocalMappingConfig(mapper.configSnapshot)
+                    }
+                } else if (cursorView != null) {
+                    startMappingEngine()
+                }
             }
 
             UserServiceState.DISCONNECTED, UserServiceState.FAILED -> {
+                if (inputMode == InputMode.UHID) {
+                    // 本地映射跑在 UserService daemon 里，断开 Binder 不代表映射已停；
+                    // 这里只重连，不要误停（否则 App 一侧抖动会把后台映射一起杀掉）。
+                    MouseRuntime.setStage(RunStage.BINDING_SHIZUKU)
+                    scheduleRebind()
+                    return
+                }
                 if (cursorView == null) return
                 stopMappingEngine()
                 MouseRuntime.mappingRunning = false
@@ -661,7 +1027,9 @@ class MouseService : Service() {
         rebindScheduled = true
         handler.postDelayed({
             rebindScheduled = false
-            if (cursorView == null || serviceManager.isReady) return@postDelayed
+            // UHID 本地映射没有自绘光标，不能再用 cursorView 作为存活条件。
+            if (serviceManager.isReady) return@postDelayed
+            if (inputMode != InputMode.UHID && cursorView == null) return@postDelayed
             if (attempt >= MAX_REBIND_ATTEMPTS) {
                 MouseRuntime.setStage(
                     RunStage.FAILED,
@@ -683,6 +1051,8 @@ class MouseService : Service() {
         modeToggleBinding = settingsRepository.loadModeToggleBinding()
         mapper.updateConfig(config)
         MouseRuntime.mapperConfig = mapper.configSnapshot
+        // UHID 本地映射：热更直接下发给 UserService 里的 Mapper，不重建设备/线程。
+        if (inputMode == InputMode.UHID) pushLocalMappingConfig(mapper.configSnapshot)
         MouseRuntime.notifyChanged()
     }
 
@@ -1360,6 +1730,8 @@ class MouseService : Service() {
 
     /** 单一出口：停映射/手柄 → 移除悬浮窗 → 撤前台通知 → 停服务。 */
     private fun stopEverything() {
+        // UHID 模式先停 UserService 里的本地映射（幂等）；触摸模式此调用直接返回。
+        stopLocalMappingInternal()
         stopMappingEngine()
         MouseRuntime.resetRunningState()
         MouseRuntime.setStage(RunStage.IDLE)
