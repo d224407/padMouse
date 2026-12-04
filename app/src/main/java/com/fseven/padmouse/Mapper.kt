@@ -90,6 +90,8 @@ class Mapper(
     private val injector: Injector,
     private var config: MapperConfig = MapperConfig(),
     private val listener: Listener? = null,
+    /** 驱动 60Hz tick 与延迟任务的 Handler（本地映射时由 UserService 传入 HandlerThread 的 Handler）。 */
+    private val handler: Handler = Handler(Looper.getMainLooper()),
 ) {
 
     /** 实际注入动作的抽象，MainActivity 用 ShizukuServiceManager 实现。 */
@@ -175,7 +177,6 @@ class Mapper(
 
     /** 组合判定窗口内延迟执行的单键动作。 */
     private val pendingKeyActions = HashMap<Int, Runnable>()
-    private val handler = Handler(Looper.getMainLooper())
 
     /** 每个系统动作最近一次触发时间，用于 200ms 防抖。 */
     private val lastSystemActionAt = HashMap<SystemAction, Long>()

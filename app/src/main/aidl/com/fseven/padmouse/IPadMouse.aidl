@@ -87,4 +87,15 @@ interface IPadMouse {
     void startProbe();
     void stopProbe();
     String readProbe();
+
+    // 进程内本地映射（Mapper 下沉）：读手柄 → 映射 → 注入全部在 UserService 进程完成，
+    // App 侧只下发配置与屏幕尺寸，不再经 Binder 回传手柄事件。
+    // config 为 k=v;... 编码串（空串 = 默认配置），未知 key 忽略。
+    // startLocalMapping 幂等：先停旧实例再按新配置重建；重复调用不会叠加线程。
+    void startLocalMapping(String config, int screenW, int screenH);
+    void stopLocalMapping();
+    void updateLocalMappingConfig(String config);
+    boolean isLocalMappingRunning();
+    // 运行状态摘要：running/screen/pid 等，供日志与诊断使用。
+    String localMappingStatus();
 }

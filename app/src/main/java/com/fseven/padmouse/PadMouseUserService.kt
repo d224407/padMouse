@@ -34,6 +34,9 @@ class PadMouseUserService : IPadMouse.Stub() {
     /** 保留监听器，独占开关变化时用新配置重建读取器。 */
     private var gamepadListener: IGamepadListener? = null
 
+    /** App（经 Binder）注册的原始监听器；本地映射运行期间让位给进程内 listener。 */
+    private var appGamepadListener: IGamepadListener? = null
+
     /** App 提供的加载路径，供 GamepadReader 显式 System.load 原生 ioctl 库。 */
     private var libPaths: NativeLibPaths? = null
 
@@ -141,6 +144,331 @@ class PadMouseUserService : IPadMouse.Stub() {
                 "beat=$probeBeats pid=${Process.myPid()} up=${upSeconds}s"
             )
         }
+    }
+
+    // ---------------------------------------------------------------- 进程内本地映射（Mapper 下沉）
+    // 读手柄 → 映射 → 注入全部在 UserService 进程内闭环：
+    // - 本地 IGamepadListener 直接喂 Mapper#onKey/onAxis；
+    // - 本地 Injector 直接调用本类的注入方法（UHID / 触摸 / systemAction），不走 Binder。
+    private val localMappingLock = Any()
+    private var localMappingThread: HandlerThread? = null
+    private var localMappingHandler: Handler? = null
+    @Volatile
+    private var localMapper: Mapper? = null
+    private var localPreviousListener: IGamepadListener? = null
+    @Volatile
+    private var localMappingRunning = false
+    private var localScreenW = 0
+    private var localScreenH = 0
+    private var localConfigRaw: String? = null
+
+    /** 直接调用本类注入方法的 Mapper 注入器；全部在当前进程内完成。 */
+    private inner class LocalInjector : Mapper.Injector {
+        override fun tap(x: Float, y: Float) = this@PadMouseUserService.tap(x, y)
+        override fun rightClick(x: Float, y: Float) = this@PadMouseUserService.rightClick(x, y)
+        override fun middleClick(x: Float, y: Float) = this@PadMouseUserService.middleClick(x, y)
+        override fun touchDown(x: Float, y: Float) = down(x, y)
+        override fun touchMove(x: Float, y: Float) = move(x, y)
+        override fun touchUp(x: Float, y: Float) = up(x, y)
+        override fun mouseDown(x: Float, y: Float, button: Int) =
+            this@PadMouseUserService.mouseDown(x, y, button)
+        override fun mouseUp(x: Float, y: Float, button: Int) =
+            this@PadMouseUserService.mouseUp(x, y, button)
+        override fun mouseMove(x: Float, y: Float, buttonState: Int) =
+            this@PadMouseUserService.mouseMove(x, y, buttonState)
+        override fun scroll(x: Float, y: Float, h: Float, v: Float) =
+            this@PadMouseUserService.scroll(x, y, h, v)
+
+        override fun systemAction(action: SystemAction) {
+            runCatching { SystemActions { cmd -> shellExec(cmd) }.run(action) }
+                .onFailure { Log.w(LOCAL_TAG, "系统动作 $action 失败", it) }
+        }
+
+        override fun uhidMove(dx: Int, dy: Int) = uhidMouseMove(dx, dy)
+        override fun uhidButton(mask: Int) = uhidMouseButton(mask)
+        override fun uhidWheel(delta: Int) = uhidMouseWheel(delta)
+    }
+
+    /** 进程内手柄监听：按键喂 Mapper#onKey，轴事件喂 Mapper#onAxis。 */
+    private inner class LocalGamepadListener : IGamepadListener.Stub() {
+        override fun onEvent(type: Int, code: Int, value: Int) {
+            if (type != EV_KEY) return
+            localMapper?.onKey(code, value)
+        }
+
+        override fun onAxis(code: Int, normalized: Float) {
+            localMapper?.onAxis(code, normalized)
+        }
+
+        override fun onDeviceInfo(summary: String) {
+            Log.i(LOCAL_TAG, "手柄设备: $summary")
+        }
+    }
+
+    /**
+     * 启动进程内映射：幂等，先停旧实例再按新配置重建。
+     * screenW/H <= 0 时用 shell 权限从 DisplayManager（dumpsys display）读取主屏尺寸。
+     */
+    override fun startLocalMapping(config: String?, screenW: Int, screenH: Int) {
+        synchronized(localMappingLock) {
+            stopLocalMappingLocked()
+
+            val (width, height) = if (screenW > 0 && screenH > 0) {
+                screenW to screenH
+            } else {
+                primaryDisplaySize()
+            }
+            val parsed = decodeMapperConfig(config)
+            val thread = HandlerThread("local-mapper").apply { start() }
+            val handler = Handler(thread.looper)
+            val mapper = Mapper(LocalInjector(), parsed, null, handler)
+            val listener = LocalGamepadListener()
+
+            localMappingThread = thread
+            localMappingHandler = handler
+            localMapper = mapper
+            localMappingRunning = true
+            localScreenW = width
+            localScreenH = height
+            localConfigRaw = config
+
+            Log.i(
+                LOCAL_TAG,
+                "本地映射启动: screenW=$width screenH=$height uid=${Process.myUid()} pid=${Process.myPid()} " +
+                    "configLen=${config?.length ?: 0}"
+            )
+            mapper.start(width, height)
+
+            // 读取器换成本地 listener：事件不再经 Binder 回 App。
+            synchronized(gamepadLock) {
+                localPreviousListener = gamepadListener
+                gamepadListener = listener
+                gamepadReader?.stop()
+                gamepadReader = GamepadReader(listener, exclusiveMode, mouseMode, libPaths)
+                    .also { it.start() }
+            }
+            Log.i(
+                LOCAL_TAG,
+                "本地映射就绪: isLocalMappingRunning=${mapper.isRunning} " +
+                    "screenW=$width screenH=$height exclusive=$exclusiveMode mouseMode=$mouseMode"
+            )
+        }
+    }
+
+    override fun stopLocalMapping() {
+        synchronized(localMappingLock) { stopLocalMappingLocked() }
+    }
+
+    /** 停止本地映射并把读取器 listener 切回 App 注册的 AIDL listener。 */
+    private fun stopLocalMappingLocked() {
+        val mapper = localMapper
+        val handler = localMappingHandler
+        val thread = localMappingThread
+        val wasRunning = localMappingRunning
+
+        localMapper = null
+        localMappingHandler = null
+        localMappingThread = null
+        localMappingRunning = false
+
+        if (mapper != null) {
+            if (handler != null) {
+                // 在映射线程上停，保证 releaseAll 与 tick 不并发；quitSafely 会先处理该消息。
+                handler.post { mapper.stop() }
+            } else {
+                mapper.stop()
+            }
+        }
+        thread?.quitSafely()
+
+        synchronized(gamepadLock) {
+            val fallback = localPreviousListener ?: appGamepadListener
+            localPreviousListener = null
+            gamepadListener = fallback
+            gamepadReader?.stop()
+            gamepadReader = if (fallback != null) {
+                GamepadReader(fallback, exclusiveMode, mouseMode, libPaths).also { it.start() }
+            } else {
+                null
+            }
+        }
+
+        localScreenW = 0
+        localScreenH = 0
+        localConfigRaw = null
+        if (wasRunning) Log.i(LOCAL_TAG, "本地映射停止 pid=${Process.myPid()}")
+    }
+
+    override fun updateLocalMappingConfig(config: String?) {
+        synchronized(localMappingLock) {
+            localConfigRaw = config
+            val parsed = decodeMapperConfig(config)
+            val handler = localMappingHandler
+            val target = localMapper
+            if (handler != null) {
+                handler.post { target?.updateConfig(parsed) }
+            } else {
+                target?.updateConfig(parsed)
+            }
+            Log.i(LOCAL_TAG, "本地映射配置更新 configLen=${config?.length ?: 0}")
+        }
+    }
+
+    override fun isLocalMappingRunning(): Boolean = synchronized(localMappingLock) {
+        localMappingRunning && localMapper?.isRunning == true
+    }
+
+    override fun localMappingStatus(): String = synchronized(localMappingLock) {
+        "running=$localMappingRunning mapperRunning=${localMapper?.isRunning == true} " +
+            "screen=${localScreenW}x$localScreenH threadAlive=${localMappingThread?.isAlive == true} " +
+            "pid=${Process.myPid()} configLen=${localConfigRaw?.length ?: 0}"
+    }
+
+    /** 调试自启：仅当标记文件存在时，用默认配置 + 主屏尺寸启动本地映射。 */
+    private fun debugAutoStartLocalMapping() {
+        val flag = File(DEBUG_LOCAL_MAPPING_FLAG)
+        if (!flag.exists()) return
+        val (width, height) = primaryDisplaySize()
+        val config = encodeMapperConfig(MapperConfig())
+        Log.i(
+            LOCAL_TAG,
+            "检测到调试开关 $DEBUG_LOCAL_MAPPING_FLAG，自动启动本地映射 screenW=$width screenH=$height"
+        )
+        startLocalMapping(config, width, height)
+        Log.i(LOCAL_TAG, "调试自启结果: ${localMappingStatus()}")
+    }
+
+    /** 主屏尺寸：优先解析 dumpsys display 的 displayId 0 行，回退 wm size。 */
+    private fun primaryDisplaySize(): Pair<Int, Int> = runCatching {
+        val dump = shellExec("dumpsys display")
+        val line = dump.lineSequence()
+            .firstOrNull { it.contains("DisplayInfo{") && it.contains("displayId 0") }
+        val match = line?.let { Regex("real\\s+(\\d+)\\s*x\\s*(\\d+)").find(it) }
+        if (match != null) {
+            val w = match.groupValues[1].toInt()
+            val h = match.groupValues[2].toInt()
+            if (w > 0 && h > 0) return@runCatching w to h
+        }
+        val wm = shellExec("wm size")
+        val fallback = Regex("(\\d+)x(\\d+)").findAll(wm).lastOrNull()
+        if (fallback != null) {
+            val w = fallback.groupValues[1].toInt()
+            val h = fallback.groupValues[2].toInt()
+            if (w > 0 && h > 0) return@runCatching w to h
+        }
+        0 to 0
+    }.getOrDefault(0 to 0)
+
+    // ---------------------------------------------------------------- 配置编解码（k=v;...）
+
+    /** 编码 MapperConfig 全部字段；绑定用逗号分隔，值内不含 ; 与 =。 */
+    private fun encodeMapperConfig(config: MapperConfig): String {
+        val parts = ArrayList<String>()
+        fun put(key: String, value: Any) {
+            parts.add("$key=$value")
+        }
+        put("deadzone", config.deadzone)
+        put("speedPxPerSec", config.speedPxPerSec)
+        put("exponent", config.exponent)
+        put("longPressMs", config.longPressMs)
+        put("triggerThreshold", config.triggerThreshold)
+        put("scrollNotchesPerSecond", config.scrollNotchesPerSecond)
+        put("moveAxisX", config.moveAxisX)
+        put("moveAxisY", config.moveAxisY)
+        put("scrollAxisX", config.scrollAxisX)
+        put("scrollAxisY", config.scrollAxisY)
+        put("systemDebounceMs", config.systemDebounceMs)
+        put("chordGraceMs", config.chordGraceMs)
+        put(
+            "buttonBindings",
+            config.buttonBindings.entries.joinToString(",") { "${it.key}:${it.value.name}" }
+        )
+        put(
+            "axisBindings",
+            config.axisBindings.entries.joinToString(",") { "${it.key}:${it.value.name}" }
+        )
+        put(
+            "systemBindings",
+            config.systemBindings.entries.joinToString(",") {
+                "${it.key.name}:${it.value.code}:${it.value.direction}:${it.value.chordCode}"
+            }
+        )
+        return parts.joinToString(";")
+    }
+
+    /** 解码配置串；缺失字段沿用默认值，未知 key 跳过，非法值忽略。 */
+    private fun decodeMapperConfig(raw: String?): MapperConfig {
+        var config = MapperConfig()
+        if (raw.isNullOrBlank()) return config
+        for (part in raw.split(';')) {
+            if (part.isBlank()) continue
+            val eq = part.indexOf('=')
+            if (eq <= 0) continue
+            val key = part.substring(0, eq).trim()
+            val value = part.substring(eq + 1).trim()
+            config = when (key) {
+                "deadzone" -> value.toFloatOrNull()?.let { config.copy(deadzone = it) } ?: config
+                "speedPxPerSec" -> value.toFloatOrNull()?.let { config.copy(speedPxPerSec = it) } ?: config
+                "exponent" -> value.toFloatOrNull()?.let { config.copy(exponent = it) } ?: config
+                "longPressMs" -> value.toLongOrNull()?.let { config.copy(longPressMs = it) } ?: config
+                "triggerThreshold" ->
+                    value.toFloatOrNull()?.let { config.copy(triggerThreshold = it) } ?: config
+                "scrollNotchesPerSecond" ->
+                    value.toFloatOrNull()?.let { config.copy(scrollNotchesPerSecond = it) } ?: config
+                "moveAxisX" -> value.toIntOrNull()?.let { config.copy(moveAxisX = it) } ?: config
+                "moveAxisY" -> value.toIntOrNull()?.let { config.copy(moveAxisY = it) } ?: config
+                "scrollAxisX" -> value.toIntOrNull()?.let { config.copy(scrollAxisX = it) } ?: config
+                "scrollAxisY" -> value.toIntOrNull()?.let { config.copy(scrollAxisY = it) } ?: config
+                "systemDebounceMs" ->
+                    value.toLongOrNull()?.let { config.copy(systemDebounceMs = it) } ?: config
+                "chordGraceMs" -> value.toLongOrNull()?.let { config.copy(chordGraceMs = it) } ?: config
+                "buttonBindings" -> config.copy(buttonBindings = decodeButtonBindings(value))
+                "axisBindings" -> config.copy(axisBindings = decodeAxisBindings(value))
+                "systemBindings" -> config.copy(systemBindings = decodeSystemBindings(value))
+                else -> config
+            }
+        }
+        return config
+    }
+
+    private fun decodeButtonBindings(value: String): Map<Int, MouseAction> {
+        val result = LinkedHashMap<Int, MouseAction>()
+        for (item in value.split(',')) {
+            val idx = item.indexOf(':')
+            if (idx <= 0) continue
+            val code = item.substring(0, idx).toIntOrNull() ?: continue
+            val action = runCatching { MouseAction.valueOf(item.substring(idx + 1)) }.getOrNull()
+                ?: continue
+            result[code] = action
+        }
+        return result
+    }
+
+    private fun decodeAxisBindings(value: String): Map<Int, MouseAction> {
+        val result = LinkedHashMap<Int, MouseAction>()
+        for (item in value.split(',')) {
+            val idx = item.indexOf(':')
+            if (idx <= 0) continue
+            val code = item.substring(0, idx).toIntOrNull() ?: continue
+            val action = runCatching { MouseAction.valueOf(item.substring(idx + 1)) }.getOrNull()
+                ?: continue
+            result[code] = action
+        }
+        return result
+    }
+
+    private fun decodeSystemBindings(value: String): Map<SystemAction, ActionBinding> {
+        val result = LinkedHashMap<SystemAction, ActionBinding>()
+        for (item in value.split(',')) {
+            val pieces = item.split(':')
+            if (pieces.size != 4) continue
+            val action = runCatching { SystemAction.valueOf(pieces[0]) }.getOrNull() ?: continue
+            val code = pieces[1].toIntOrNull() ?: continue
+            val direction = pieces[2].toIntOrNull() ?: continue
+            val chordCode = pieces[3].toIntOrNull() ?: 0
+            result[action] = ActionBinding(code, direction, chordCode)
+        }
+        return result
     }
 
     override fun tap(x: Float, y: Float) {
@@ -288,6 +616,12 @@ class PadMouseUserService : IPadMouse.Stub() {
     override fun startGamepadCapture(listener: IGamepadListener?) {
         val target = listener ?: return
         synchronized(gamepadLock) {
+            appGamepadListener = target
+            // 本地映射运行期间读取器归进程内 listener 所有；App 监听器仅记录，切回时恢复。
+            if (localMappingRunning) {
+                Log.i(LOCAL_TAG, "本地映射运行中，保留进程内 listener（App listener 已记录）")
+                return
+            }
             gamepadReader?.stop()
             gamepadListener = target
             gamepadReader = GamepadReader(target, exclusiveMode, mouseMode, libPaths)
@@ -296,6 +630,9 @@ class PadMouseUserService : IPadMouse.Stub() {
     }
 
     override fun stopGamepadCapture() {
+        // 若本地映射由调试开关自启，停止捕获时一并停掉映射，避免残留线程。
+        synchronized(gamepadLock) { appGamepadListener = null }
+        stopLocalMapping()
         synchronized(gamepadLock) {
             gamepadReader?.stop()
             gamepadReader = null
@@ -739,6 +1076,12 @@ class PadMouseUserService : IPadMouse.Stub() {
         }
     }
 
+    init {
+        // 调试自启（本卡验收用）：标记文件存在时用默认配置 + 主屏尺寸启动进程内映射。
+        runCatching { debugAutoStartLocalMapping() }
+            .onFailure { Log.w(LOCAL_TAG, "调试自启本地映射失败", it) }
+    }
+
     companion object {
         /** InputManager.INJECT_INPUT_EVENT_MODE_ASYNC */
         private const val INJECT_MODE_ASYNC = 0
@@ -756,5 +1099,14 @@ class PadMouseUserService : IPadMouse.Stub() {
 
         /** 心跳间隔。 */
         private const val PROBE_INTERVAL_MS = 5_000L
+
+        /** 本地映射日志 tag（验收：adb logcat | grep PadMouseLocalMapping）。 */
+        private const val LOCAL_TAG = "PadMouseLocalMapping"
+
+        /** 调试自启标记文件：存在则 UserService 构造时自动启动本地映射。 */
+        private const val DEBUG_LOCAL_MAPPING_FLAG = "/data/local/tmp/padmouse_local_mapping"
+
+        /** Linux input-event-codes：EV_KEY。 */
+        private const val EV_KEY = 1
     }
 }
