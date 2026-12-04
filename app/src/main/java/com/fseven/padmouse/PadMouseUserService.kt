@@ -1,6 +1,8 @@
 package com.fseven.padmouse
 
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Process
 import android.util.Log
@@ -69,6 +71,76 @@ class PadMouseUserService : IPadMouse.Stub() {
     private var rumbleError: String? = null
     private val rumbleExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "gamepad-rumble").apply { isDaemon = true }
+    }
+
+    // ---------------------------------------------------------------- 后台化地基：心跳探针（临时验证用）
+    // 目的：验证 daemon UserService 进程在 App 进程死亡后是否仍存活。
+    // 探针只在 UserService 进程内跑（HandlerThread + logcat），与映射逻辑无关。
+    private val probeLock = Any()
+    private var probeThread: HandlerThread? = null
+    private var probeHandler: Handler? = null
+    private var probeTick: Runnable? = null
+    private var probeBeats = 0
+    private var probeStartAt = 0L
+    private var probeLastBeatAt = 0L
+
+    /** 启动心跳：幂等，重复调用不会叠加线程。 */
+    override fun startProbe() {
+        synchronized(probeLock) {
+            if (probeThread != null) return
+            probeBeats = 0
+            probeStartAt = SystemClock.uptimeMillis()
+            probeLastBeatAt = probeStartAt
+            val thread = HandlerThread("PadMouseProbe").apply { start() }
+            val handler = Handler(thread.looper)
+            val tick = object : Runnable {
+                override fun run() {
+                    beat()
+                    handler.postDelayed(this, PROBE_INTERVAL_MS)
+                }
+            }
+            probeThread = thread
+            probeHandler = handler
+            probeTick = tick
+            // 立刻先打一拍，验证时无需等满 5 秒。
+            handler.post(tick)
+            Log.i(PROBE_TAG, "probe started pid=${Process.myPid()}")
+        }
+    }
+
+    /** 停止心跳并释放线程。 */
+    override fun stopProbe() {
+        val (thread, handler, tick) = synchronized(probeLock) {
+            val t = probeThread
+            val h = probeHandler
+            val k = probeTick
+            probeThread = null
+            probeHandler = null
+            probeTick = null
+            Triple(t, h, k)
+        }
+        tick?.let { handler?.removeCallbacks(it) }
+        thread?.quitSafely()
+        Log.i(PROBE_TAG, "probe stopped pid=${Process.myPid()} beats=$probeBeats")
+    }
+
+    /** 当前探针状态：pid/存活时长/心跳次数/最后一次心跳的 uptimeMillis。 */
+    override fun readProbe(): String = synchronized(probeLock) {
+        val now = SystemClock.uptimeMillis()
+        val upMs = if (probeStartAt == 0L) 0L else now - probeStartAt
+        "pid=${Process.myPid()} upMs=$upMs beats=$probeBeats lastBeatAt=$probeLastBeatAt"
+    }
+
+    private fun beat() {
+        synchronized(probeLock) {
+            probeBeats += 1
+            probeLastBeatAt = SystemClock.uptimeMillis()
+            val upSeconds = (probeLastBeatAt - probeStartAt) / 1000
+            Log.i(
+                PROBE_TAG,
+                "beat=$probeBeats pid=${Process.myPid()} up=${upSeconds}s"
+            )
+        }
     }
 
     override fun tap(x: Float, y: Float) {
@@ -678,5 +750,11 @@ class PadMouseUserService : IPadMouse.Stub() {
         private const val RUMBLE_STOP_DELAY_MS = 20L
 
         private const val HAPTICS_PREFIX = "手柄震动不可用："
+
+        /** 心跳探针 logcat tag（固定，方便 adb logcat -s PadMouseProbe 过滤）。 */
+        private const val PROBE_TAG = "PadMouseProbe"
+
+        /** 心跳间隔。 */
+        private const val PROBE_INTERVAL_MS = 5_000L
     }
 }

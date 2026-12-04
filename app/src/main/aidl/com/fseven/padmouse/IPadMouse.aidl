@@ -79,4 +79,12 @@ interface IPadMouse {
     void rumbleStop(int effectId);
     // 空串 = 手柄震动可用；否则为「手柄震动不可用：<原因>」。
     String hapticsStatus();
+
+    // 后台化地基验证：UserService 心跳探针。
+    // startProbe 幂等（重复调用不叠加线程），每 5 秒打一行 logcat（tag=PadMouseProbe）
+    // 并更新进程内计数；readProbe 返回
+    // "pid=<pid> upMs=<毫秒> beats=<次数> lastBeatAt=<uptimeMillis>"。
+    void startProbe();
+    void stopProbe();
+    String readProbe();
 }
