@@ -471,6 +471,13 @@ class MouseService : Service() {
         val mode = settingsRepository.loadInputMode()
         inputMode = mode
 
+        // 打开 app 时的状态同步：只重新注册切屏回调并回填运行状态，
+        // 不能走到下面的 stopLocalMappingInternal / startLocalMappingFlow，避免中断正在跑的映射。
+        if (action == ACTION_SYNC_STATE) {
+            syncLocalMappingRunningState()
+            return START_NOT_STICKY
+        }
+
         // UHID：映射与手柄读取都在 UserService（shell uid）进程内闭环，App 侧不再需要常驻前台服务。
         if (mode == InputMode.UHID) return onStartCommandUhid(action)
 
@@ -545,6 +552,12 @@ class MouseService : Service() {
         }
 
         when (action) {
+            ACTION_SYNC_STATE -> {
+                // 只同步运行状态并重新注册切屏回调（running=true 分支内注册），不启停映射。
+                syncLocalMappingRunningState()
+                return START_NOT_STICKY
+            }
+
             ACTION_STOP -> {
                 stopRequestedExplicitly = true
                 stopEverything()
@@ -785,9 +798,10 @@ class MouseService : Service() {
 
     // ---------------------------------------------------------------- 切屏提示（UserService 回调）
 
-    /** 注册切屏回调：重复调用覆盖旧回调（App 重启后可重新接上）。 */
+    /** 注册切屏回调：先注销再注册（幂等，防旧 binder/旧 Messenger 残留；App 重启后可重新接上）。 */
     private fun registerDisplaySwitchCallback() {
         val binder = uhidBinder() ?: return
+        unregisterDisplaySwitchCallback()
         runCatching { binder.registerDisplaySwitchCallback(displaySwitchCallback) }
             .onFailure { Log.w(TAG, "注册切屏回调失败", it) }
     }
@@ -1945,6 +1959,8 @@ class MouseService : Service() {
         const val ACTION_UPDATE_VIBRATION = "com.fseven.padmouse.action.UPDATE_VIBRATION"
         const val ACTION_UPDATE_INPUT_MODE = "com.fseven.padmouse.action.UPDATE_INPUT_MODE"
         const val ACTION_STOP = "com.fseven.padmouse.action.STOP_CURSOR"
+        /** 仅同步运行状态并重新注册切屏回调，不启动/停止映射。 */
+        const val ACTION_SYNC_STATE = "com.fseven.padmouse.action.SYNC_STATE"
 
         const val EXTRA_SIZE_DP = "extra_size_dp"
         const val EXTRA_COLOR = "extra_color"

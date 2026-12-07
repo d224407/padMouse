@@ -316,6 +316,11 @@ class MainActivity : AppCompatActivity() {
         serviceManager = MouseRuntime.ensureManager(this)
         serviceManager.bindNow()
         renderUserServiceState(MouseRuntime.userServiceState)
+        // 打开/回到 app 时让 MouseService 重新注册切屏回调（Binder 事务可唤醒冻结进程），
+        // 广播唤醒只保留给 app 进程真死后的兜底，避免 MIUI Greezer 拦截导致切屏提示丢失。
+        startService(
+            Intent(this, MouseService::class.java).setAction(MouseService.ACTION_SYNC_STATE)
+        )
         // 回到界面时以 :input 的真实状态为准（服务可能已被系统回收）。
         refreshLocalMappingRunning()
         renderRunState()
