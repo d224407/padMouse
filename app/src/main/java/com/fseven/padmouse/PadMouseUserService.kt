@@ -1,11 +1,9 @@
 package com.fseven.padmouse
 
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
-import android.os.Message
 import android.os.Messenger
 import android.os.Process
 import android.util.Log
@@ -921,7 +919,7 @@ class PadMouseUserService : IPadMouse.Stub() {
                 val diag = displayDiagnostics()
                 Log.w(LOCAL_TAG, "光标切屏失败: UHID 主屏设备未创建\n" + diag)
                 recordDisplaySwitchEvent(-1, diag)
-                notifyDisplaySwitch(-1, null, diag)
+                notifyDisplaySwitch(-1, null)
                 return
             }
             if (synchronized(uhidLock) { activeIndex } == 1) {
@@ -936,7 +934,7 @@ class PadMouseUserService : IPadMouse.Stub() {
                         val diag = displayDiagnostics()
                         Log.w(LOCAL_TAG, "光标切屏失败: 未检测到副屏\n" + diag)
                         recordDisplaySwitchEvent(-1, diag)
-                        notifyDisplaySwitch(-1, null, diag)
+                        notifyDisplaySwitch(-1, null)
                         rumble(CURSOR_DISPLAY_FAIL_RUMBLE_MS, CURSOR_DISPLAY_FAIL_RUMBLE_STRENGTH)
                         return
                     }
@@ -945,7 +943,7 @@ class PadMouseUserService : IPadMouse.Stub() {
                         val diag = displayDiagnostics()
                         Log.w(LOCAL_TAG, "光标切屏失败: 副屏 UHID 创建失败\n" + diag)
                         recordDisplaySwitchEvent(-1, diag)
-                        notifyDisplaySwitch(-1, null, diag)
+                        notifyDisplaySwitch(-1, null)
                         rumble(CURSOR_DISPLAY_FAIL_RUMBLE_MS, CURSOR_DISPLAY_FAIL_RUMBLE_STRENGTH)
                         return
                     }
@@ -1004,35 +1002,14 @@ class PadMouseUserService : IPadMouse.Stub() {
     }
 
     /**
-     * 主动回调 App 弹切屏提示（替代 App 轮询：Binder 可唤醒被 MIUI 冻结的后台进程）。
+     * 统一走 shell 广播弹切屏提示。
      *
-     * App 进程已死（无回调或 send 抛 DeadObjectException）时，回调发不出去，
-     * 改用 shell 显式广播唤醒 app 的 DisplaySwitchReceiver 弹悬浮提示。
-     * app 活着（send 成功）时不发广播，避免双弹。
+     * 不再经 Messenger 回调 App 显示：MIUI 冻结后台 app 时回调能送到、overlay 也 addView 成功，
+     * 但窗口渲染被吞，用户看不到提示。广播路径会唤醒 app 的 DisplaySwitchReceiver 弹悬浮窗，
+     * 实测可见。回调注册/注销接口保留（App 侧代码不动），仅提示不再依赖它。
      */
-    private fun notifyDisplaySwitch(result: Int, pick: DisplayPick?, detail: String = "") {
-        val target = synchronized(displaySwitchCallbackLock) { displaySwitchCallback }
-        if (target == null) {
-            // 没有注册回调：app 进程不在（或尚未注册），走广播唤醒。
-            broadcastDisplaySwitch(result, pick)
-            return
-        }
-        val message = Message.obtain(null, MSG_DISPLAY_SWITCH_PUSH).apply {
-            arg1 = result
-            arg2 = pick?.displayId ?: 0
-            data = Bundle().apply {
-                putInt(KEY_DISPLAY_INDEX, pick?.index ?: 0)
-                putInt(KEY_DISPLAY_TOTAL, pick?.total ?: 0)
-                putString(KEY_DISPLAY_DETAIL, detail)
-            }
-        }
-        runCatching { target.send(message) }.onFailure { error ->
-            Log.w(LOCAL_TAG, "切屏回调发送失败，清除回调并改走广播", error)
-            synchronized(displaySwitchCallbackLock) {
-                if (displaySwitchCallback === target) displaySwitchCallback = null
-            }
-            broadcastDisplaySwitch(result, pick)
-        }
+    private fun notifyDisplaySwitch(result: Int, pick: DisplayPick?) {
+        broadcastDisplaySwitch(result, pick)
     }
 
     /**
