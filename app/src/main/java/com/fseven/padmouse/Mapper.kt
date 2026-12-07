@@ -122,7 +122,7 @@ class Mapper(
         fun onCursor(x: Float, y: Float) {}
         fun onVector(leftX: Float, leftY: Float, rightX: Float, rightY: Float) {}
         fun onAction(action: MapperAction, atMillis: Long) {}
-        /** LT + RT 同时按下（组合热键，用于切换主屏/副屏）。 */
+        /** 切屏热键（右摇杆按下）触发，用于切换主屏/副屏。 */
         fun onTriggerChord() {}
     }
 
@@ -163,11 +163,6 @@ class Mapper(
 
     private var primaryHeld = false
     private var secondaryHeld = false
-    /** 扳机按下的滞回状态，用于识别 LT+RT 组合热键。 */
-    private var leftTriggerActive = false
-    private var rightTriggerActive = false
-    /** 组合热键每次按下只触发一次，松开后再复位。 */
-    private var triggerChordFired = false
 
     /** 当前物理按下的键（用于组合键判定）。 */
     private val heldKeys = LinkedHashSet<Int>()
@@ -282,6 +277,12 @@ class Mapper(
     /** 按键事件：value = 1 按下 / 0 松开 / 2 自动重复。 */
     fun onKey(code: Int, value: Int) {
         if (!running || value == 2) return
+        // 切屏热键：右摇杆按下单触发，松开直接吞掉。
+        // 必须在系统绑定/鼠标映射之前处理，既避免额外点击，也避免落到音量加绑定。
+        if (code == DISPLAY_TOGGLE_KEY) {
+            if (value == 1) listener?.onTriggerChord()
+            return
+        }
         // 诊断：记录所有按键事件，用于确认「移动后自动点击」是否由真实按键触发。
         Log.d("PadMouseMapper", "onKey code=$code(0x${code.toString(16)}) value=$value bound=${config.buttonBindings[code]}")
         if (value == 1) {
@@ -535,32 +536,6 @@ class Mapper(
         val press = normalized >= config.triggerThreshold
         val release = normalized <= config.triggerThreshold * DefaultBindings.TRIGGER_RELEASE_RATIO
 
-        // 扳机组合热键：LT + RT 同时按下 → 切换主屏/副屏，期间不产生左右键。
-        when (action) {
-            MouseAction.LEFT_HOLD -> if (press) leftTriggerActive = true else if (release) leftTriggerActive = false
-            MouseAction.RIGHT_HOLD -> if (press) rightTriggerActive = true else if (release) rightTriggerActive = false
-            else -> Unit
-        }
-        if (leftTriggerActive && rightTriggerActive) {
-            if (!triggerChordFired) {
-                triggerChordFired = true
-                listener?.onTriggerChord()
-            }
-            // 组合期间吞掉按键动作，避免同时按下左右键。
-            if (primaryHeld) {
-                primaryHeld = false
-                if (inputMode == InputMode.UHID) refreshUhidButtons()
-                else injector.mouseUp(cursorX, cursorY, MotionEvent.BUTTON_PRIMARY)
-            }
-            if (secondaryHeld) {
-                secondaryHeld = false
-                if (inputMode == InputMode.UHID) refreshUhidButtons()
-                else injector.mouseUp(cursorX, cursorY, MotionEvent.BUTTON_SECONDARY)
-            }
-            return
-        }
-        if (!leftTriggerActive && !rightTriggerActive) triggerChordFired = false
-
         Log.d("PadMouseMapper", "updateHold action=$action value=$normalized press=$press release=$release held=$primaryHeld/$secondaryHeld")
         when (action) {
             MouseAction.LEFT_HOLD -> {
@@ -811,6 +786,9 @@ class Mapper(
     }
 
     companion object {
+        /** 切屏热键：右摇杆按下（BTN_THUMBR）。按下单触发，不产生鼠标点击。 */
+        val DISPLAY_TOGGLE_KEY = DefaultBindings.BTN_THUMBR
+
         /** 单帧最大步长，避免卡顿/恢复后光标瞬移。 */
         private const val MAX_FRAME_DT = 0.1f
 

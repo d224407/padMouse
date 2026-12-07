@@ -816,33 +816,79 @@ class PadMouseUserService : IPadMouse.Stub() {
         displayInfoPairs().firstOrNull { it.first == 0 }?.second.orEmpty()
     }.getOrDefault("")
 
+    /** 一条 DisplayInfo 的关键字段。 */
+    private data class DisplayRecord(val id: Int, val uniqueId: String, val type: String)
+
     /**
-     * 解析 dumpsys display，取出所有 (displayId, uniqueId)。
+     * 解析 dumpsys display，取出所有 DisplayInfo（displayId / uniqueId / type）。
      *
      * 必须按行解析：每条 DisplayInfo{...} 是完整的一行（2000+ 字符），
-     * 里面同时含 displayId 和 uniqueId。跨行正则会因中间夹着
+     * 里面同时含 displayId、uniqueId 和 type。跨行正则会因中间夹着
      * mBaseDisplayInfo / mOverrideDisplayInfo 两份完整输出而永远匹配不到。
      */
-    private fun displayInfoPairs(): List<Pair<Int, String>> = runCatching {
+    private fun displayRecords(): List<DisplayRecord> = runCatching {
         val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", "dumpsys display 2>/dev/null"))
         val out = proc.inputStream.bufferedReader().use { it.readText() }
         proc.waitFor()
         val idRe = Regex("displayId\\s+(\\d+)")
         val uniqRe = Regex("uniqueId\\s+\"([^\"]+)\"")
+        val typeRe = Regex("\\btype\\s+(INTERNAL|EXTERNAL|VIRTUAL|OVERLAY|WIFI)")
         out.lineSequence()
             .filter { it.contains("DisplayInfo{") }
             .mapNotNull { line ->
                 val id = idRe.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
                 val uniq = uniqRe.find(line)?.groupValues?.get(1) ?: return@mapNotNull null
-                id to uniq
+                val type = typeRe.findAll(line).lastOrNull()?.groupValues?.get(1) ?: "?"
+                DisplayRecord(id, uniq, type)
             }
-            .distinctBy { it.first }
+            .distinctBy { it.id }
             .toList()
     }.getOrDefault(emptyList())
 
+    /** 解析 dumpsys display，取出所有 (displayId, uniqueId)。 */
+    private fun displayInfoPairs(): List<Pair<Int, String>> =
+        displayRecords().map { it.id to it.uniqueId }
+
+    /**
+     * dumpsys window displays 中当前有前台窗口（mCurrentFocus / mFocusedApp 非 null）
+     * 的非 0 displayId，按出现顺序返回。
+     */
+    private fun focusedDisplayIds(): List<Int> = runCatching {
+        val proc = Runtime.getRuntime().exec(arrayOf("sh", "-c", "dumpsys window displays 2>/dev/null"))
+        val out = proc.inputStream.bufferedReader().use { it.readText() }
+        proc.waitFor()
+        val idRe = Regex("mDisplayId=(\\d+)")
+        var currentId = -1
+        val ids = LinkedHashSet<Int>()
+        out.lineSequence().forEach { line ->
+            val idMatch = idRe.find(line)
+            if (idMatch != null) {
+                currentId = idMatch.groupValues[1].toIntOrNull() ?: -1
+                return@forEach
+            }
+            val focus = line.trim()
+            val value = when {
+                focus.startsWith("mCurrentFocus=") -> focus.removePrefix("mCurrentFocus=").trim()
+                focus.startsWith("mFocusedApp=") -> focus.removePrefix("mFocusedApp=").trim()
+                else -> return@forEach
+            }
+            if (currentId > 0 && value.isNotEmpty() && !value.equals("null", ignoreCase = true)) {
+                ids.add(currentId)
+            }
+        }
+        ids.toList()
+    }.getOrDefault(emptyList())
+
+    /** 切换活跃 UHID 并清空两台设备按键，避免切屏瞬间旧设备残留按下。 */
+    private fun switchActiveLocked(target: Int) {
+        if (target != activeIndex) activeMouseLocked()?.setButtons(0)
+        activeIndex = target
+        activeMouseLocked()?.setButtons(0)
+    }
+
     override fun setActiveUhid(which: Int) {
         synchronized(uhidLock) {
-            activeIndex = if (which == 1 && secondaryMouse != null) 1 else 0
+            switchActiveLocked(if (which == 1 && secondaryMouse != null) 1 else 0)
             Log.i("PadMouseUser", "活跃设备 → ${if (activeIndex == 1) "副屏" else "主屏"}")
         }
     }
@@ -865,8 +911,8 @@ class PadMouseUserService : IPadMouse.Stub() {
                 return
             }
             if (synchronized(uhidLock) { activeIndex } == 1) {
-                // 副屏 → 主屏：只改活跃指针。
-                synchronized(uhidLock) { activeIndex = 0 }
+                // 副屏 → 主屏：切换指针并清空两台设备按键。
+                synchronized(uhidLock) { switchActiveLocked(0) }
             } else {
                 // 主屏 → 副屏。
                 if (synchronized(uhidLock) { secondaryMouse } == null) {
@@ -888,7 +934,7 @@ class PadMouseUserService : IPadMouse.Stub() {
                         return
                     }
                 }
-                synchronized(uhidLock) { activeIndex = 1 }
+                synchronized(uhidLock) { switchActiveLocked(1) }
             }
             val onSecondary = synchronized(uhidLock) { activeIndex } == 1
             recordDisplaySwitchEvent(if (onSecondary) 1 else 0)
@@ -920,9 +966,23 @@ class PadMouseUserService : IPadMouse.Stub() {
      * 这里跑在 shell 进程里，直接执行 dumpsys display 解析，最稳。
      */
     override fun externalDisplayUniqueId(): String = runCatching {
-        val pairs = displayInfoPairs()
-        Log.i("PadMouseUser", "display uniqueIds=" + pairs.joinToString { "${it.first}:${it.second}" })
-        pairs.firstOrNull { it.first != 0 }?.second ?: ""
+        val records = displayRecords().filter { it.id != 0 }
+        Log.i(
+            "PadMouseUser",
+            "display uniqueIds=" + records.joinToString { "${it.id}:${it.type}:${it.uniqueId}" }
+        )
+        // 1) 系统标记为外接屏的优先（眼镜/HDMI 等）。
+        records.firstOrNull { it.type == "EXTERNAL" && it.uniqueId.isNotBlank() }?.let {
+            return@runCatching it.uniqueId
+        }
+        // 2) 否则取有前台窗口的副屏（微信读书等虚拟屏通常有 mCurrentFocus）。
+        val recordsById = records.associateBy { it.id }
+        for (id in focusedDisplayIds()) {
+            val uniq = recordsById[id]?.uniqueId
+            if (!uniq.isNullOrBlank()) return@runCatching uniq
+        }
+        // 3) 最后回退第一个非 0 显示。
+        records.firstOrNull { it.uniqueId.isNotBlank() }?.uniqueId.orEmpty()
     }.getOrDefault("")
 
     /** 诊断文本：把解析到的每块屏（id/类型/uniqueId/是否 presentation）拼成一行行。 */
