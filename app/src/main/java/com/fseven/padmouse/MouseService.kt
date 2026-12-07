@@ -13,7 +13,6 @@ import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
-import android.hardware.display.DisplayManager
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
@@ -802,11 +801,10 @@ class MouseService : Service() {
 
     /**
      * UserService 主动回调：arg1=result（1 副屏 / 0 主屏 / -1 失败），
-     * arg2=目标 displayId，data 带 index/total/detail。已在主线程 Handler 上执行。
+     * arg2=目标 displayId（仅携带，提示统一显示在主屏），data 带 index/total/detail。已在主线程 Handler 上执行。
      */
     private fun handleDisplaySwitchMessage(message: Message) {
         val result = message.arg1
-        val displayId = message.arg2
         val data = message.data
         val index = data?.getInt(PadMouseUserService.KEY_DISPLAY_INDEX) ?: 0
         val total = data?.getInt(PadMouseUserService.KEY_DISPLAY_TOTAL) ?: 0
@@ -815,33 +813,30 @@ class MouseService : Service() {
             1 -> {
                 val text = getString(R.string.cursor_display_secondary) +
                     if (index > 0 && total > 0) " $index/$total" else ""
-                showDisplaySwitchOverlay(displayId, text)
+                showDisplaySwitchOverlay(text)
             }
-            0 -> Toast.makeText(this, R.string.cursor_display_primary, Toast.LENGTH_SHORT).show()
+            0 -> showDisplaySwitchOverlay(getString(R.string.cursor_display_primary))
             // 与旧链路 MouseService.toggleCursorDisplay 的失败文案保持一致。
             else -> Toast.makeText(this, "未检测到副屏\n" + detail, Toast.LENGTH_LONG).show()
         }
     }
 
     /**
-     * 在目标屏顶部居中显示 1.5s 提示。
-     * 副屏不能用本进程的 WindowManager（会画到主屏），必须按 displayId 建 DisplayContext。
+     * 在主屏底部居中显示 2.5s 提示。
+     *
+     * 不再按目标屏建 DisplayContext：副屏不允许 TYPE_APPLICATION_OVERLAY，addView 会失败，
+     * 退回 Toast 又会被系统提前杀，导致切屏提示「有时有有时没有」。统一用本进程（主屏）
+     * 的 WindowManager，位置与广播唤醒路径（DisplaySwitchReceiver）保持一致。
      */
-    private fun showDisplaySwitchOverlay(displayId: Int, text: String) {
+    private fun showDisplaySwitchOverlay(text: String) {
         removeDisplaySwitchOverlay()
-        val display = getSystemService(DisplayManager::class.java)?.getDisplay(displayId)
-        if (display == null) {
+        val windowManager = getSystemService(WindowManager::class.java)
+        if (windowManager == null) {
             Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
             return
         }
-        val displayContext = createDisplayContext(display)
-        val displayWindowManager = displayContext.getSystemService(WindowManager::class.java)
-        if (displayWindowManager == null) {
-            Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val density = displayContext.resources.displayMetrics.density
-        val view = TextView(displayContext).apply {
+        val density = resources.displayMetrics.density
+        val view = TextView(this).apply {
             this.text = text
             setTextColor(0xFFFFFFFF.toInt())
             textSize = 16f
@@ -863,17 +858,18 @@ class MouseService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = (88 * density).roundToInt()
+            // 底部居中，距屏幕底边 100dp（Gravity.BOTTOM 时正 y 向上偏移）。
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = (100 * density).roundToInt()
         }
-        val added = runCatching { displayWindowManager.addView(view, params) }.isSuccess
+        val added = runCatching { windowManager.addView(view, params) }.isSuccess
         if (!added) {
-            // 副屏不允许 overlay 时退回主屏 Toast，至少还能看到结果。
+            // 极少数机型 overlay 被拦截时退回 Toast，至少还能看到结果。
             Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
             return
         }
         displaySwitchOverlayView = view
-        displaySwitchOverlayWindowManager = displayWindowManager
+        displaySwitchOverlayWindowManager = windowManager
         handler.postDelayed(displaySwitchOverlayRemover, DISPLAY_SWITCH_OVERLAY_MS)
     }
 
@@ -1987,8 +1983,8 @@ class MouseService : Service() {
         private const val MAX_REBIND_ATTEMPTS = 5
         private const val EXCLUSIVE_POLL_MS = 1_500L
 
-        /** 切屏提示 overlay 停留时长。 */
-        private const val DISPLAY_SWITCH_OVERLAY_MS = 1_500L
+        /** 切屏提示 overlay 停留时长（与广播唤醒路径一致）。 */
+        private const val DISPLAY_SWITCH_OVERLAY_MS = 2_500L
 
         /** 震动日志统一用 TAG=Vibrator，方便真机排查。 */
         private const val TAG_VIBRATE = "Vibrator"
