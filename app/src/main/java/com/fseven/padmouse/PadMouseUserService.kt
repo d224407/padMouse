@@ -1005,10 +1005,18 @@ class PadMouseUserService : IPadMouse.Stub() {
 
     /**
      * 主动回调 App 弹切屏提示（替代 App 轮询：Binder 可唤醒被 MIUI 冻结的后台进程）。
-     * 没有注册回调时静默跳过；send 失败说明 App 进程已死，顺手清掉回调等下次注册。
+     *
+     * App 进程已死（无回调或 send 抛 DeadObjectException）时，回调发不出去，
+     * 改用 shell 显式广播唤醒 app 的 DisplaySwitchReceiver 弹悬浮提示。
+     * app 活着（send 成功）时不发广播，避免双弹。
      */
     private fun notifyDisplaySwitch(result: Int, pick: DisplayPick?, detail: String = "") {
-        val target = synchronized(displaySwitchCallbackLock) { displaySwitchCallback } ?: return
+        val target = synchronized(displaySwitchCallbackLock) { displaySwitchCallback }
+        if (target == null) {
+            // 没有注册回调：app 进程不在（或尚未注册），走广播唤醒。
+            broadcastDisplaySwitch(result, pick)
+            return
+        }
         val message = Message.obtain(null, MSG_DISPLAY_SWITCH_PUSH).apply {
             arg1 = result
             arg2 = pick?.displayId ?: 0
@@ -1019,11 +1027,35 @@ class PadMouseUserService : IPadMouse.Stub() {
             }
         }
         runCatching { target.send(message) }.onFailure { error ->
-            Log.w(LOCAL_TAG, "切屏回调发送失败，清除回调", error)
+            Log.w(LOCAL_TAG, "切屏回调发送失败，清除回调并改走广播", error)
             synchronized(displaySwitchCallbackLock) {
                 if (displaySwitchCallback === target) displaySwitchCallback = null
             }
+            broadcastDisplaySwitch(result, pick)
         }
+    }
+
+    /**
+     * shell 显式广播唤醒被系统杀掉的 app（--include-stopped-packages 可投递给 stopped 包）。
+     * 后台线程执行，am broadcast 要几百毫秒，不能卡住映射线程。
+     */
+    private fun broadcastDisplaySwitch(result: Int, pick: DisplayPick?) {
+        val text = displaySwitchText(result, pick)
+        val cmd = "am broadcast -n com.fseven.padmouse/.DisplaySwitchReceiver" +
+            " -a com.fseven.padmouse.action.DISPLAY_SWITCH" +
+            " --es text \"$text\" --include-stopped-packages"
+        Thread({
+            val out = shellExec(cmd)
+            Log.i(LOCAL_TAG, "切屏广播已发送: $text -> ${out.lineSequence().firstOrNull().orEmpty()}")
+        }, "display-switch-wakeup").apply { isDaemon = true }.start()
+    }
+
+    /** 与 App 内提示文案保持一致（单行，失败不带换行诊断）。 */
+    private fun displaySwitchText(result: Int, pick: DisplayPick?): String = when (result) {
+        1 -> "光标已切到副屏" +
+            if (pick != null && pick.index > 0 && pick.total > 0) " ${pick.index}/${pick.total}" else ""
+        0 -> "光标已切到主屏"
+        else -> "未检测到副屏"
     }
 
     /** 记录一次切屏结果（覆盖未消费的旧事件，避免重复弹窗；AIDL 兼容保留）。 */

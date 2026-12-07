@@ -39,6 +39,15 @@
                 android:value="gamepad_mouse_emulation" />
         </service>
 
+        <!-- 切屏提示：app 进程不在时由 UserService（shell）显式广播唤醒，只弹悬浮提示。 -->
+        <receiver
+            android:name=".DisplaySwitchReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.fseven.padmouse.action.DISPLAY_SWITCH" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"
