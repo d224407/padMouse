@@ -1036,8 +1036,16 @@ class PadMouseUserService : IPadMouse.Stub() {
     }
 
     /**
-     * shell 显式广播唤醒被系统杀掉的 app（--include-stopped-packages 可投递给 stopped 包）。
-     * 后台线程执行，am broadcast 要几百毫秒，不能卡住映射线程。
+     * shell 显式广播唤醒 app 的 DisplaySwitchReceiver（--include-stopped-packages 可投递给 stopped 包）。
+     *
+     * MIUI Greezer 冻结后台 app 时会扣下广播（Greezer Denial ... need cached broadcast），
+     * 冻结进程既收不到广播也弹不出提示。所以先探明 app 状态再决定路径：
+     * - 前台：前台进程不被冻结，直接广播（force-stop 会关掉界面，禁止）；
+     * - 后台存活（可能已冻结）：am force-stop 让旧进程退出，再广播触发冷启动；
+     * - 已死：直接广播冷启动。
+     * force-stop 只杀 app 主进程，:input 是独立 shell 进程，不受影响。
+     *
+     * 后台线程执行，am 命令要几百毫秒，不能卡住映射线程。
      */
     private fun broadcastDisplaySwitch(result: Int, pick: DisplayPick?) {
         val text = displaySwitchText(result, pick)
@@ -1045,10 +1053,43 @@ class PadMouseUserService : IPadMouse.Stub() {
             " -a com.fseven.padmouse.action.DISPLAY_SWITCH" +
             " --es text \"$text\" --include-stopped-packages"
         Thread({
+            val foreground = appInForeground()
+            val pid = shellExec("pidof $APP_PACKAGE")
+            val alive = pid.any { it.isDigit() }
+            when {
+                foreground -> Log.i(
+                    LOCAL_TAG,
+                    "切屏唤醒: 前台直达（不 force-stop）pid=${pid.take(32)}"
+                )
+
+                alive -> {
+                    val stop = shellExec("am force-stop $APP_PACKAGE")
+                    Log.i(
+                        LOCAL_TAG,
+                        "切屏唤醒: 后台存活→force-stop 后冷启动广播 pid=${pid.take(32)}" +
+                            " stop=${stop.lineSequence().firstOrNull().orEmpty()}"
+                    )
+                    // 等旧进程真正退出，避免广播投递给正在被杀的进程而丢失提示。
+                    runCatching { Thread.sleep(APP_RESTART_WAIT_MS) }
+                }
+
+                else -> Log.i(
+                    LOCAL_TAG,
+                    "切屏唤醒: app 已死→直接冷启动广播 pid=${pid.take(32)}"
+                )
+            }
             val out = shellExec(cmd)
             Log.i(LOCAL_TAG, "切屏广播已发送: $text -> ${out.lineSequence().firstOrNull().orEmpty()}")
         }, "display-switch-wakeup").apply { isDaemon = true }.start()
     }
+
+    /** app 是否在前台：resumed/topResumed activity 属于本包。dump 很大，先 grep 再判断。 */
+    private fun appInForeground(): Boolean = runCatching {
+        val dump = shellExec(
+            "dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity'"
+        )
+        dump.contains(APP_PACKAGE)
+    }.getOrDefault(false)
 
     /** 与 App 内提示文案保持一致（单行，失败不带换行诊断）。 */
     private fun displaySwitchText(result: Int, pick: DisplayPick?): String = when (result) {
@@ -1445,6 +1486,12 @@ class PadMouseUserService : IPadMouse.Stub() {
 
         /** 切屏失败震动强度：双马达满幅。 */
         private const val CURSOR_DISPLAY_FAIL_RUMBLE_STRENGTH = 0xFFFF
+
+        /** 宿主 app 包名：广播唤醒 / 进程探活用。 */
+        private const val APP_PACKAGE = "com.fseven.padmouse"
+
+        /** 后台存活时 force-stop 后等待旧进程退出的时间，避免广播投递给将死进程。 */
+        private const val APP_RESTART_WAIT_MS = 400L
 
         /** App 切屏回调：消息 what。 */
         internal const val MSG_DISPLAY_SWITCH_PUSH = 1
