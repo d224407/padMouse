@@ -70,6 +70,13 @@ class PadMouseUserService : IPadMouse.Stub() {
     /** 串行化 LT+RT 切屏（含补建设备时的 dumpsys 探测），避免与映射线程并发改设备状态。 */
     private val cursorDisplayLock = Any()
 
+    /**
+     * 最近一次 LT+RT 切屏结果，供 App 轮询消费后弹 Toast。
+     * 格式 "<result>|<uptimeMillis>|<detail>"；UserService 在 shell 进程内没有 UI。
+     */
+    private val displaySwitchEventLock = Any()
+    private var displaySwitchEvent: String? = null
+
     /** M13：手柄 FF_RUMBLE 下发状态；到时自动 stop + destroy。 */
     private val rumbleLock = Any()
     private var lastRumbleAt = 0L
@@ -866,13 +873,17 @@ class PadMouseUserService : IPadMouse.Stub() {
                     // 眼镜后插：此刻补建副屏设备。dumpsys 探测不持 uhidLock，避免阻塞注入。
                     val uniq = externalDisplayUniqueId()
                     if (uniq.isBlank()) {
-                        Log.w(LOCAL_TAG, "光标切屏失败: 未检测到副屏\n" + displayDiagnostics())
+                        val diag = displayDiagnostics()
+                        Log.w(LOCAL_TAG, "光标切屏失败: 未检测到副屏\n" + diag)
+                        recordDisplaySwitchEvent(-1, diag)
                         rumble(CURSOR_DISPLAY_FAIL_RUMBLE_MS, CURSOR_DISPLAY_FAIL_RUMBLE_STRENGTH)
                         return
                     }
                     createUhidMouse(uniq)
                     if (synchronized(uhidLock) { secondaryMouse } == null) {
-                        Log.w(LOCAL_TAG, "光标切屏失败: 副屏 UHID 创建失败\n" + displayDiagnostics())
+                        val diag = displayDiagnostics()
+                        Log.w(LOCAL_TAG, "光标切屏失败: 副屏 UHID 创建失败\n" + diag)
+                        recordDisplaySwitchEvent(-1, diag)
                         rumble(CURSOR_DISPLAY_FAIL_RUMBLE_MS, CURSOR_DISPLAY_FAIL_RUMBLE_STRENGTH)
                         return
                     }
@@ -880,11 +891,26 @@ class PadMouseUserService : IPadMouse.Stub() {
                 synchronized(uhidLock) { activeIndex = 1 }
             }
             val onSecondary = synchronized(uhidLock) { activeIndex } == 1
+            recordDisplaySwitchEvent(if (onSecondary) 1 else 0)
             // 预热：一进一出零位移，让系统把新活跃设备绑定到目标显示。
             uhidMouseMove(1, 0)
             uhidMouseMove(-1, 0)
             Log.i(LOCAL_TAG, "光标切屏 → " + if (onSecondary) "副屏" else "主屏")
         }
+    }
+
+    /** 记录一次切屏结果（覆盖未消费的旧事件，避免重复弹窗）。 */
+    private fun recordDisplaySwitchEvent(result: Int, detail: String = "") {
+        synchronized(displaySwitchEventLock) {
+            displaySwitchEvent = "$result|" + SystemClock.uptimeMillis() + "|" + detail
+        }
+    }
+
+    /** App 轮询：取出并清空最近一次切屏事件；无事件返回空串。 */
+    override fun consumeDisplaySwitchEvent(): String = synchronized(displaySwitchEventLock) {
+        val event = displaySwitchEvent
+        displaySwitchEvent = null
+        event ?: ""
     }
 
     /**

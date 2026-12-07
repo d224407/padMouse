@@ -62,6 +62,12 @@ interface IPadMouse {
      * 供 App 在切屏失败时直接弹给用户看（不需要连 adb）。
      */
     String displayDiagnostics();
+    /**
+     * 读取即清空。空串 = 无事件；否则 "<result>|<uptimeMillis>|<detail>"。
+     * result: 1 = 切到副屏，0 = 切回主屏，-1 = 失败（detail 为屏幕诊断文本）。
+     * 供 App 轮询后弹 Toast：UserService 在 shell 进程内无 UI，不能直接弹。
+     */
+    String consumeDisplaySwitchEvent();
     void destroyUhidMouse();
     // 相对位移（像素）；实现侧按 HID int8 上限 ±127 拆分多次上报。
     void uhidMouseMove(int dx, int dy);

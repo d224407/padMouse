@@ -211,6 +211,14 @@ class MouseService : Service() {
         }
     }
 
+    /** 切屏事件轮询：UserService 在 shell 进程内无 UI，App 取回结果后弹 Toast。 */
+    private val displaySwitchEventPoller = object : Runnable {
+        override fun run() {
+            pollDisplaySwitchEvent()
+            handler.postDelayed(this, DISPLAY_SWITCH_POLL_MS)
+        }
+    }
+
     /** 窗口级透明度动画；同时决定输入使用的 opacity。 */
     private var windowAlphaAnimator: ValueAnimator? = null
 
@@ -749,6 +757,7 @@ class MouseService : Service() {
         MouseRuntime.notifyChanged()
         handler.removeCallbacks(exclusiveStatusPoller)
         handler.postDelayed(exclusiveStatusPoller, EXCLUSIVE_POLL_MS)
+        startDisplaySwitchPolling()
         refreshHapticsStatus()
         Log.i(
             TAG,
@@ -757,10 +766,53 @@ class MouseService : Service() {
         )
     }
 
+    // ---------------------------------------------------------------- 切屏 Toast 轮询
+
+    /** 启动切屏事件轮询（幂等：先移除旧回调再 post，避免重复启动叠加）。 */
+    private fun startDisplaySwitchPolling() {
+        handler.removeCallbacks(displaySwitchEventPoller)
+        handler.postDelayed(displaySwitchEventPoller, DISPLAY_SWITCH_POLL_MS)
+    }
+
+    private fun stopDisplaySwitchPolling() {
+        handler.removeCallbacks(displaySwitchEventPoller)
+    }
+
+    /**
+     * 读取并消费 UserService 的切屏事件（"<result>|<uptimeMillis>|<detail>"）。
+     * 超过 5s 的旧事件直接丢弃：app 重启后不会把之前的切屏结果再弹一遍。
+     * Binder 断开 / 未连接时静默跳过（下一轮重试）。
+     */
+    private fun pollDisplaySwitchEvent() {
+        val binder = uhidBinder() ?: return
+        val raw = runCatching { binder.consumeDisplaySwitchEvent() }.getOrNull()
+        if (raw.isNullOrEmpty()) return
+        val parts = raw.split('|', limit = 3)
+        if (parts.size < 2) return
+        val result = parts[0].trim().toIntOrNull() ?: return
+        val timestamp = parts[1].trim().toLongOrNull() ?: return
+        val detail = if (parts.size > 2) parts[2] else ""
+        if (SystemClock.uptimeMillis() - timestamp > DISPLAY_SWITCH_EVENT_MAX_AGE_MS) {
+            Log.d(TAG, "丢弃过期切屏事件: " + raw)
+            return
+        }
+        when (result) {
+            1 -> showDisplaySwitchToast(getString(R.string.cursor_display_secondary), Toast.LENGTH_SHORT)
+            0 -> showDisplaySwitchToast(getString(R.string.cursor_display_primary), Toast.LENGTH_SHORT)
+            // 与旧链路 MouseService.toggleCursorDisplay 的失败文案保持一致。
+            else -> showDisplaySwitchToast("未检测到副屏\n" + detail, Toast.LENGTH_LONG)
+        }
+    }
+
+    private fun showDisplaySwitchToast(text: String, duration: Int) {
+        handler.post { Toast.makeText(this, text, duration).show() }
+    }
+
     /** 本地映射兜底：回到旧链路（前台服务 + 通知 + 自绘光标/触摸注入）。 */
     private fun fallbackToLegacyEngine(reason: String) {
         Log.w(TAG, "UHID 本地映射不可用，回退旧链路: " + reason)
         localMappingStartPending = false
+        stopDisplaySwitchPolling()
         if (localMappingRequested) {
             uhidBinder()?.let { binder -> runCatching { binder.stopLocalMapping() } }
             localMappingRequested = false
@@ -805,6 +857,7 @@ class MouseService : Service() {
         MouseRuntime.setStage(RunStage.RUNNING)
         handler.removeCallbacks(exclusiveStatusPoller)
         handler.postDelayed(exclusiveStatusPoller, EXCLUSIVE_POLL_MS)
+        startDisplaySwitchPolling()
         MouseRuntime.notifyChanged()
     }
 
@@ -827,6 +880,7 @@ class MouseService : Service() {
     /** 停止本地映射（幂等）：停 Mapper/读取器并销毁 UHID 设备。 */
     private fun stopLocalMappingInternal() {
         localMappingStartPending = false
+        stopDisplaySwitchPolling()
         if (!localMappingRequested) return
         localMappingRequested = false
         val binder = uhidBinder()
@@ -1853,6 +1907,10 @@ class MouseService : Service() {
         private const val REBIND_DELAY_MS = 1000L
         private const val MAX_REBIND_ATTEMPTS = 5
         private const val EXCLUSIVE_POLL_MS = 1_500L
+
+        /** 切屏事件轮询周期与事件最大存活时间（app 重启不弹旧 Toast）。 */
+        private const val DISPLAY_SWITCH_POLL_MS = 400L
+        private const val DISPLAY_SWITCH_EVENT_MAX_AGE_MS = 5_000L
 
         /** 震动日志统一用 TAG=Vibrator，方便真机排查。 */
         private const val TAG_VIBRATE = "Vibrator"
