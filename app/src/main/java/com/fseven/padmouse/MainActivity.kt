@@ -144,6 +144,17 @@ class MainActivity : AppCompatActivity() {
     private var disconnectNotified = false
     private var mappingRenderScheduled = false
 
+    /**
+     * :input 本地映射的实时状态。
+     * MouseService 被系统 idle 停止/进程被杀后 [MouseService.isRunning] 会归零，
+     * 但 :input 里的映射仍在跑，界面必须以 binder 的实时查询结果为准。
+     */
+    @Volatile
+    private var liveLocalMappingRunning = false
+
+    /** 避免轮询叠加多次 binder 查询。 */
+    private var liveQueryInFlight = false
+
     /** 用户在「未授权」时点了启动：授权链路完成后自动继续启动。 */
     private var startAfterGrant = false
 
@@ -154,6 +165,7 @@ class MainActivity : AppCompatActivity() {
     private val runStatePoller = object : Runnable {
         override fun run() {
             if (isFinishing || isDestroyed) return
+            refreshLocalMappingRunning()
             renderRunState()
             runStatusValue.postDelayed(this, RUN_STATE_POLL_MS)
         }
@@ -276,7 +288,7 @@ class MainActivity : AppCompatActivity() {
         selfTestButton.setOnClickListener { runSelfTest() }
         testTapButton.setOnClickListener { runTestTap() }
         gamepadRefreshButton.setOnClickListener { refreshGamepadInfo() }
-        runToggleButton.setOnClickListener { setCursorEnabled(!MouseService.isRunning) }
+        runToggleButton.setOnClickListener { setCursorEnabled(!isMappingRunningNow()) }
 
         setupSystemBindings()
         setupMouseBindings()
@@ -304,6 +316,8 @@ class MainActivity : AppCompatActivity() {
         serviceManager = MouseRuntime.ensureManager(this)
         serviceManager.bindNow()
         renderUserServiceState(MouseRuntime.userServiceState)
+        // 回到界面时以 :input 的真实状态为准（服务可能已被系统回收）。
+        refreshLocalMappingRunning()
         renderRunState()
         renderMappingPanel()
         renderGamepadPanel()
@@ -552,6 +566,47 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- 二、运行开关
 
+    /** 运行开关的真实状态：App 侧服务在跑，或 :input 里的本地映射在跑。 */
+    private fun isMappingRunningNow(): Boolean =
+        MouseService.isRunning || liveLocalMappingRunning
+
+    /**
+     * 实时查询 :input 的 isLocalMappingRunning()，不依赖 MouseService 是否存活。
+     * 结果回主线程刷新大按钮与映射面板；权限未就绪时直接跳过（保持现有降级展示）。
+     */
+    private fun refreshLocalMappingRunning() {
+        if (!::runStatusValue.isInitialized || liveQueryInFlight) return
+        val manager = MouseRuntime.ensureManager(this)
+        if (!manager.isReady) return
+        liveQueryInFlight = true
+        injectExecutor.execute {
+            val running = MouseService.queryLocalMappingRunning(this)
+            runOnUiThread {
+                liveQueryInFlight = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                applyLocalMappingRunning(running)
+            }
+        }
+    }
+
+    /** 应用实时查询结果：进程重启后 stage 还是 IDLE，这里按真实状态补齐。 */
+    private fun applyLocalMappingRunning(running: Boolean) {
+        if (liveLocalMappingRunning != running) {
+            liveLocalMappingRunning = running
+            when {
+                running && MouseRuntime.stage != RunStage.FAILED ->
+                    MouseRuntime.setStage(RunStage.RUNNING)
+
+                !running && !MouseService.isRunning &&
+                    MouseRuntime.stage == RunStage.RUNNING ->
+                    MouseRuntime.setStage(RunStage.IDLE)
+            }
+        }
+        renderRunState()
+        renderMappingStatus()
+        renderMappingPanel()
+    }
+
     private fun setCursorEnabled(enabled: Boolean) {
         if (!enabled) {
             startAfterGrant = false
@@ -626,13 +681,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopCursorService(showToast: Boolean = false) {
+        // 用户主动停止：先复位静态标记，服务已被系统回收时按钮也能立即同步。
+        MouseService.markUserStopRequested()
         stopService(Intent(this, MouseService::class.java))
+        // UHID 模式下 MouseService 可能早已被系统 idle 停止，stopService 停不到 :input 里的映射，
+        // 直接调 binder.stopLocalMapping 保证「停止」真实生效（幂等）。
+        stopLocalMappingViaBinder()
         MouseRuntime.setStage(RunStage.IDLE)
         MouseRuntime.resetRunningState()
+        liveLocalMappingRunning = false
         renderRunState()
+        renderMappingStatus()
         renderMappingPanel()
         if (showToast) {
             Toast.makeText(this, R.string.cursor_toast_overlay_revoked, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** 停止按钮落点：直接调 UserService binder 停本地映射，完成后刷新状态。 */
+    private fun stopLocalMappingViaBinder() {
+        val manager = MouseRuntime.ensureManager(this)
+        if (!manager.isReady) return
+        injectExecutor.execute {
+            val stopped = MouseService.stopLocalMappingFromUi(this)
+            if (!stopped) Log.w(TAG, "停止本地映射失败（UserService 可能已断开）")
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                liveLocalMappingRunning = false
+                renderRunState()
+                renderMappingStatus()
+                renderMappingPanel()
+            }
         }
     }
 
@@ -646,8 +725,13 @@ class MainActivity : AppCompatActivity() {
 
     /** 运行状态与大按钮文案；阶段文案来自 MouseService 的共享状态。 */
     private fun renderRunState() {
-        val running = MouseService.isRunning
-        val stage = MouseRuntime.stage
+        val running = isMappingRunningNow()
+        // 进程重启后共享阶段是 IDLE，但本地映射仍在跑：按实时状态显示「运行中」。
+        val stage = if (running && MouseRuntime.stage == RunStage.IDLE) {
+            RunStage.RUNNING
+        } else {
+            MouseRuntime.stage
+        }
         val detail = MouseRuntime.stageDetail
         val statusText = when {
             stage == RunStage.FAILED ->
@@ -1754,9 +1838,9 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- 映射状态（只读）
 
-    /** 映射运行在 MouseService 内；这里只做状态展示。 */
+    /** 映射运行在 MouseService / UserService 内；这里只做状态展示。 */
     private fun renderMappingStatus() {
-        if (!MouseRuntime.mappingRunning) {
+        if (!isMappingRunningNow()) {
             mappingStatus.setText(
                 if (MouseService.gameMode) R.string.mapping_status_game_mode
                 else R.string.mapping_status_idle
@@ -1785,7 +1869,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderMappingPanel() {
         if (!::mappingCursorValue.isInitialized) return
-        val running = MouseRuntime.mappingRunning
+        val running = isMappingRunningNow()
         mappingCursorValue.text = if (running) {
             getString(R.string.mapping_cursor_value, MouseRuntime.cursorX, MouseRuntime.cursorY)
         } else {

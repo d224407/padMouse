@@ -603,14 +603,15 @@ class MouseService : Service() {
     }
 
     override fun onDestroy() {
-        // UHID 本地映射运行在 UserService 进程里：
-        // - 用户主动停止（点停止 / ACTION_STOP，此时界面在前台）→ 真正停掉映射；
-        // - App 服务被系统回收（划掉最近任务、后台服务限额）→ 保留映射，手柄继续可用。
-        val keepLocalMapping = inputMode == InputMode.UHID && localMappingRequested &&
-            !stopRequestedExplicitly && !MouseRuntime.appForeground
+        // UHID 本地映射运行在 UserService 进程里，onDestroy 只代表 App 侧服务被回收：
+        // - 用户主动停止（点停止 / ACTION_STOP）→ 真正停掉映射并复位状态；
+        // - 其它情况（系统 60s idle 停止、划掉最近任务、进程回收）→ 保留映射，
+        //   界面「运行中/未运行」由 MainActivity 实时查询 binder.isLocalMappingRunning() 得出，
+        //   这里不能把 MouseRuntime.mappingRunning 强制置 false，否则会出现「显示未运行但鼠标可用」。
+        val keepLocalMapping = inputMode == InputMode.UHID && !stopRequestedExplicitly
 
         if (keepLocalMapping) {
-            Log.i(TAG, "UHID：App 服务退出，本地映射保留在 UserService 继续运行")
+            Log.i(TAG, "UHID：App 服务退出，本地映射保留在 UserService，运行状态由界面实时查询")
         } else {
             if (localMappingRequested) stopLocalMappingInternal()
             // 先停引擎再清 Handler，保证 stop() 的收尾（松键/抬笔）有机会执行。
@@ -2087,6 +2088,46 @@ class MouseService : Service() {
 
         fun setGameModeState(enabled: Boolean) {
             gameMode = enabled
+        }
+
+        /**
+         * 影响范围不含 ShizukuServiceManager.kt：按字段类型取回当前 UserService 代理，
+         * 与实例侧 uhidBinderField 同一口径；未连接时返回 null。
+         */
+        private val uiBinderField by lazy {
+            ShizukuServiceManager::class.java.declaredFields
+                .firstOrNull { IPadMouse::class.java.isAssignableFrom(it.type) }
+                ?.apply { isAccessible = true }
+        }
+
+        private fun uiBinder(context: Context): IPadMouse? = runCatching {
+            uiBinderField?.get(MouseRuntime.ensureManager(context)) as? IPadMouse
+        }.getOrNull()
+
+        /**
+         * 界面实时查询 :input 里的本地映射是否在跑。
+         * MouseService 被系统 idle 停止或 App 进程被杀后静态状态会归零，不能作为运行依据。
+         */
+        fun queryLocalMappingRunning(context: Context): Boolean {
+            val binder = uiBinder(context) ?: return false
+            return runCatching { binder.isLocalMappingRunning() }.getOrDefault(false)
+        }
+
+        /**
+         * 界面「停止」：直接停 UserService 里的本地映射。
+         * MouseService 已被系统回收时 stopService 停不到它，必须走 binder。
+         */
+        fun stopLocalMappingFromUi(context: Context): Boolean {
+            val binder = uiBinder(context) ?: return false
+            val stopped = runCatching { binder.stopLocalMapping() }.isSuccess
+            if (stopped) isRunning = false
+            return stopped
+        }
+
+        /** UI 主动停止：onDestroy 走显式停止分支（真正停映射并复位状态）。 */
+        fun markUserStopRequested() {
+            instance?.stopRequestedExplicitly = true
+            isRunning = false
         }
 
         @Volatile
