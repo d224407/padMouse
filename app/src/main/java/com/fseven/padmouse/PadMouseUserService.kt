@@ -67,6 +67,9 @@ class PadMouseUserService : IPadMouse.Stub() {
     /** 0 = 主屏设备在发事件；1 = 副屏设备。 */
     private var activeIndex = 0
 
+    /** 串行化 LT+RT 切屏（含补建设备时的 dumpsys 探测），避免与映射线程并发改设备状态。 */
+    private val cursorDisplayLock = Any()
+
     /** M13：手柄 FF_RUMBLE 下发状态；到时自动 stop + destroy。 */
     private val rumbleLock = Any()
     private var lastRumbleAt = 0L
@@ -197,6 +200,11 @@ class PadMouseUserService : IPadMouse.Stub() {
         override fun uhidWheel(delta: Int) = uhidMouseWheel(delta)
     }
 
+    /** 进程内 Mapper 回调：LT+RT 组合键 → 主/副屏切换，不走 Binder。 */
+    private inner class LocalMapperListener : Mapper.Listener {
+        override fun onTriggerChord() = toggleCursorDisplayLocal()
+    }
+
     /** 进程内手柄监听：按键喂 Mapper#onKey，轴事件喂 Mapper#onAxis。 */
     private inner class LocalGamepadListener : IGamepadListener.Stub() {
         override fun onEvent(type: Int, code: Int, value: Int) {
@@ -231,7 +239,7 @@ class PadMouseUserService : IPadMouse.Stub() {
             val parsed = decodeMapperConfig(config)
             val thread = HandlerThread("local-mapper").apply { start() }
             val handler = Handler(thread.looper)
-            val mapper = Mapper(LocalInjector(), parsed, null, handler)
+            val mapper = Mapper(LocalInjector(), parsed, LocalMapperListener(), handler)
             val listener = LocalGamepadListener()
 
             localMappingThread = thread
@@ -837,6 +845,49 @@ class PadMouseUserService : IPadMouse.Stub() {
     }
 
     /**
+     * LT + RT 同时按下 → 主屏/副屏切换（本地映射进程内闭环，不经 Binder）。
+     *
+     * 设备 DisplayId 在创建时由 uniq 决定，运行时改不了，所以已建好的设备只切换活跃指针；
+     * 仅当副屏设备缺失（眼镜后插）时才用当前探测到的 uniq 补建双设备。
+     * createUhidMouse 会把 activeIndex 归零，补建后需重新指向副屏。
+     */
+    private fun toggleCursorDisplayLocal() {
+        synchronized(cursorDisplayLock) {
+            if (synchronized(uhidLock) { primaryMouse } == null) {
+                Log.w(LOCAL_TAG, "光标切屏失败: UHID 主屏设备未创建")
+                return
+            }
+            if (synchronized(uhidLock) { activeIndex } == 1) {
+                // 副屏 → 主屏：只改活跃指针。
+                synchronized(uhidLock) { activeIndex = 0 }
+            } else {
+                // 主屏 → 副屏。
+                if (synchronized(uhidLock) { secondaryMouse } == null) {
+                    // 眼镜后插：此刻补建副屏设备。dumpsys 探测不持 uhidLock，避免阻塞注入。
+                    val uniq = externalDisplayUniqueId()
+                    if (uniq.isBlank()) {
+                        Log.w(LOCAL_TAG, "光标切屏失败: 未检测到副屏\n" + displayDiagnostics())
+                        rumble(CURSOR_DISPLAY_FAIL_RUMBLE_MS, CURSOR_DISPLAY_FAIL_RUMBLE_STRENGTH)
+                        return
+                    }
+                    createUhidMouse(uniq)
+                    if (synchronized(uhidLock) { secondaryMouse } == null) {
+                        Log.w(LOCAL_TAG, "光标切屏失败: 副屏 UHID 创建失败\n" + displayDiagnostics())
+                        rumble(CURSOR_DISPLAY_FAIL_RUMBLE_MS, CURSOR_DISPLAY_FAIL_RUMBLE_STRENGTH)
+                        return
+                    }
+                }
+                synchronized(uhidLock) { activeIndex = 1 }
+            }
+            val onSecondary = synchronized(uhidLock) { activeIndex } == 1
+            // 预热：一进一出零位移，让系统把新活跃设备绑定到目标显示。
+            uhidMouseMove(1, 0)
+            uhidMouseMove(-1, 0)
+            Log.i(LOCAL_TAG, "光标切屏 → " + if (onSecondary) "副屏" else "主屏")
+        }
+    }
+
+    /**
      * 查外接屏（副屏）的 uniqueId。
      *
      * Display.getUniqueId() 是 hidden API，普通 App 反射会被 hiddenapi 拦截；
@@ -1199,5 +1250,11 @@ class PadMouseUserService : IPadMouse.Stub() {
 
         /** 震动强度（uint16 的 strong/weak magnitude）。 */
         private const val MODE_TOGGLE_RUMBLE_STRENGTH = 0x8000
+
+        /** 切屏失败震动反馈（未接眼镜时提示一次）。 */
+        private const val CURSOR_DISPLAY_FAIL_RUMBLE_MS = 200
+
+        /** 切屏失败震动强度：双马达满幅。 */
+        private const val CURSOR_DISPLAY_FAIL_RUMBLE_STRENGTH = 0xFFFF
     }
 }
