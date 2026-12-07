@@ -1,9 +1,12 @@
 package com.fseven.padmouse
 
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Message
+import android.os.Messenger
 import android.os.Process
 import android.util.Log
 import android.os.SystemClock
@@ -76,6 +79,14 @@ class PadMouseUserService : IPadMouse.Stub() {
      */
     private val displaySwitchEventLock = Any()
     private var displaySwitchEvent: String? = null
+
+    /**
+     * App 注册的切屏回调：UserService 在 shell 进程内没有 UI，
+     * 用 Messenger 主动唤醒 App（Binder 回调可唤醒被冻结的后台进程）后由 App 弹提示。
+     * App 重启后重新 register 覆盖旧值；send 失败（进程已死）时自动清空。
+     */
+    private val displaySwitchCallbackLock = Any()
+    private var displaySwitchCallback: Messenger? = null
 
     /** M13：手柄 FF_RUMBLE 下发状态；到时自动 stop + destroy。 */
     private val rumbleLock = Any()
@@ -907,7 +918,10 @@ class PadMouseUserService : IPadMouse.Stub() {
     private fun toggleCursorDisplayLocal() {
         synchronized(cursorDisplayLock) {
             if (synchronized(uhidLock) { primaryMouse } == null) {
-                Log.w(LOCAL_TAG, "光标切屏失败: UHID 主屏设备未创建")
+                val diag = displayDiagnostics()
+                Log.w(LOCAL_TAG, "光标切屏失败: UHID 主屏设备未创建\n" + diag)
+                recordDisplaySwitchEvent(-1, diag)
+                notifyDisplaySwitch(-1, null, diag)
                 return
             }
             if (synchronized(uhidLock) { activeIndex } == 1) {
@@ -922,6 +936,7 @@ class PadMouseUserService : IPadMouse.Stub() {
                         val diag = displayDiagnostics()
                         Log.w(LOCAL_TAG, "光标切屏失败: 未检测到副屏\n" + diag)
                         recordDisplaySwitchEvent(-1, diag)
+                        notifyDisplaySwitch(-1, null, diag)
                         rumble(CURSOR_DISPLAY_FAIL_RUMBLE_MS, CURSOR_DISPLAY_FAIL_RUMBLE_STRENGTH)
                         return
                     }
@@ -930,6 +945,7 @@ class PadMouseUserService : IPadMouse.Stub() {
                         val diag = displayDiagnostics()
                         Log.w(LOCAL_TAG, "光标切屏失败: 副屏 UHID 创建失败\n" + diag)
                         recordDisplaySwitchEvent(-1, diag)
+                        notifyDisplaySwitch(-1, null, diag)
                         rumble(CURSOR_DISPLAY_FAIL_RUMBLE_MS, CURSOR_DISPLAY_FAIL_RUMBLE_STRENGTH)
                         return
                     }
@@ -937,7 +953,11 @@ class PadMouseUserService : IPadMouse.Stub() {
                 synchronized(uhidLock) { switchActiveLocked(1) }
             }
             val onSecondary = synchronized(uhidLock) { activeIndex } == 1
-            recordDisplaySwitchEvent(if (onSecondary) 1 else 0)
+            val result = if (onSecondary) 1 else 0
+            // 副屏带上屏编号（1-based）+ 非 0 屏总数，供 App 显示「副屏 2/2」。
+            val pick = if (onSecondary) pickDisplay() else null
+            recordDisplaySwitchEvent(result)
+            notifyDisplaySwitch(result, pick)
             // 预热：一进一出零位移，让系统把新活跃设备绑定到目标显示。
             uhidMouseMove(1, 0)
             uhidMouseMove(-1, 0)
@@ -945,7 +965,68 @@ class PadMouseUserService : IPadMouse.Stub() {
         }
     }
 
-    /** 记录一次切屏结果（覆盖未消费的旧事件，避免重复弹窗）。 */
+    /** 一块可切屏目标：uniqueId + displayId + 1-based 序号 + 非 0 屏总数。 */
+    private data class DisplayPick(
+        val uniqueId: String,
+        val displayId: Int,
+        val index: Int,
+        val total: Int,
+    )
+
+    /**
+     * 选出要切的副屏：EXTERNAL → 有前台窗口 → 首个非 0。
+     * index 为 1-based（在「非 0 屏」列表中的位置），total 为非 0 屏数量。
+     */
+    private fun pickDisplay(records: List<DisplayRecord> = displayRecords().filter { it.id != 0 }): DisplayPick? {
+        if (records.isEmpty()) return null
+        val focused = focusedDisplayIds()
+        val chosen = records.firstOrNull { it.type == "EXTERNAL" && it.uniqueId.isNotBlank() }
+            ?: records.firstOrNull { focused.contains(it.id) && it.uniqueId.isNotBlank() }
+            ?: records.firstOrNull { it.uniqueId.isNotBlank() }
+            ?: return null
+        return DisplayPick(chosen.uniqueId, chosen.id, records.indexOf(chosen) + 1, records.size)
+    }
+
+    override fun registerDisplaySwitchCallback(callback: Messenger?) {
+        if (callback == null) return
+        synchronized(displaySwitchCallbackLock) { displaySwitchCallback = callback }
+        Log.i(LOCAL_TAG, "切屏回调已注册")
+    }
+
+    override fun unregisterDisplaySwitchCallback(callback: Messenger?) {
+        synchronized(displaySwitchCallbackLock) {
+            val current = displaySwitchCallback
+            if (current == null || callback == null || current.binder === callback.binder) {
+                displaySwitchCallback = null
+            }
+        }
+        Log.i(LOCAL_TAG, "切屏回调已注销")
+    }
+
+    /**
+     * 主动回调 App 弹切屏提示（替代 App 轮询：Binder 可唤醒被 MIUI 冻结的后台进程）。
+     * 没有注册回调时静默跳过；send 失败说明 App 进程已死，顺手清掉回调等下次注册。
+     */
+    private fun notifyDisplaySwitch(result: Int, pick: DisplayPick?, detail: String = "") {
+        val target = synchronized(displaySwitchCallbackLock) { displaySwitchCallback } ?: return
+        val message = Message.obtain(null, MSG_DISPLAY_SWITCH_PUSH).apply {
+            arg1 = result
+            arg2 = pick?.displayId ?: 0
+            data = Bundle().apply {
+                putInt(KEY_DISPLAY_INDEX, pick?.index ?: 0)
+                putInt(KEY_DISPLAY_TOTAL, pick?.total ?: 0)
+                putString(KEY_DISPLAY_DETAIL, detail)
+            }
+        }
+        runCatching { target.send(message) }.onFailure { error ->
+            Log.w(LOCAL_TAG, "切屏回调发送失败，清除回调", error)
+            synchronized(displaySwitchCallbackLock) {
+                if (displaySwitchCallback === target) displaySwitchCallback = null
+            }
+        }
+    }
+
+    /** 记录一次切屏结果（覆盖未消费的旧事件，避免重复弹窗；AIDL 兼容保留）。 */
     private fun recordDisplaySwitchEvent(result: Int, detail: String = "") {
         synchronized(displaySwitchEventLock) {
             displaySwitchEvent = "$result|" + SystemClock.uptimeMillis() + "|" + detail
@@ -971,18 +1052,8 @@ class PadMouseUserService : IPadMouse.Stub() {
             "PadMouseUser",
             "display uniqueIds=" + records.joinToString { "${it.id}:${it.type}:${it.uniqueId}" }
         )
-        // 1) 系统标记为外接屏的优先（眼镜/HDMI 等）。
-        records.firstOrNull { it.type == "EXTERNAL" && it.uniqueId.isNotBlank() }?.let {
-            return@runCatching it.uniqueId
-        }
-        // 2) 否则取有前台窗口的副屏（微信读书等虚拟屏通常有 mCurrentFocus）。
-        val recordsById = records.associateBy { it.id }
-        for (id in focusedDisplayIds()) {
-            val uniq = recordsById[id]?.uniqueId
-            if (!uniq.isNullOrBlank()) return@runCatching uniq
-        }
-        // 3) 最后回退第一个非 0 显示。
-        records.firstOrNull { it.uniqueId.isNotBlank() }?.uniqueId.orEmpty()
+        // 选屏规则与切屏提示共用一份（EXTERNAL → 有前台窗口 → 首个非 0）。
+        pickDisplay(records)?.uniqueId.orEmpty()
     }.getOrDefault("")
 
     /** 诊断文本：把解析到的每块屏（id/类型/uniqueId/是否 presentation）拼成一行行。 */
@@ -1342,5 +1413,13 @@ class PadMouseUserService : IPadMouse.Stub() {
 
         /** 切屏失败震动强度：双马达满幅。 */
         private const val CURSOR_DISPLAY_FAIL_RUMBLE_STRENGTH = 0xFFFF
+
+        /** App 切屏回调：消息 what。 */
+        internal const val MSG_DISPLAY_SWITCH_PUSH = 1
+
+        /** 回调 data key：1-based 屏序号 / 非 0 屏总数 / 失败诊断文本。 */
+        internal const val KEY_DISPLAY_INDEX = "index"
+        internal const val KEY_DISPLAY_TOTAL = "total"
+        internal const val KEY_DISPLAY_DETAIL = "detail"
     }
 }

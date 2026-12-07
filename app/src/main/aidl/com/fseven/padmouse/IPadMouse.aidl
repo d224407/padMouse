@@ -1,6 +1,7 @@
 // PadMouse UserService 对外接口：运行在 Shizuku shell 进程内，负责实际输入注入。
 package com.fseven.padmouse;
 
+import android.os.Messenger;
 import com.fseven.padmouse.IGamepadListener;
 
 interface IPadMouse {
@@ -68,6 +69,15 @@ interface IPadMouse {
      * 供 App 轮询后弹 Toast：UserService 在 shell 进程内无 UI，不能直接弹。
      */
     String consumeDisplaySwitchEvent();
+    /**
+     * 切屏回调：UserService 在 shell 进程内没有 UI，改用 Messenger 主动唤醒 App
+     * （Binder 回调可以唤醒被 MIUI GreezeManager 冻结的后台进程），由 App 弹提示。
+     * 回调消息：what=MSG_DISPLAY_SWITCH_PUSH(1)，arg1=result（1 副屏 / 0 主屏 / -1 失败），
+     * arg2=目标 displayId，data 里带 index（1-based）、total（非 0 屏数）、detail（诊断文本）。
+     * 重复 register 覆盖旧回调；send 失败（App 进程已死）自动清空。
+     */
+    void registerDisplaySwitchCallback(in Messenger callback);
+    void unregisterDisplaySwitchCallback(in Messenger callback);
     void destroyUhidMouse();
     // 相对位移（像素）；实现侧按 HID int8 上限 ±127 拆分多次上报。
     void uhidMouseMove(int dx, int dy);

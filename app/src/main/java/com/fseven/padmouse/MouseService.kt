@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.os.Binder
@@ -18,6 +19,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Message
+import android.os.Messenger
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -25,8 +28,10 @@ import android.os.VibratorManager
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ServiceCompat
 import java.util.concurrent.ExecutorService
@@ -211,13 +216,24 @@ class MouseService : Service() {
         }
     }
 
-    /** 切屏事件轮询：UserService 在 shell 进程内无 UI，App 取回结果后弹 Toast。 */
-    private val displaySwitchEventPoller = object : Runnable {
-        override fun run() {
-            pollDisplaySwitchEvent()
-            handler.postDelayed(this, DISPLAY_SWITCH_POLL_MS)
+    /**
+     * 切屏提示回调：UserService 用 Messenger 主动唤醒 app（Binder 回调可唤醒被
+     * MIUI GreezeManager 冻结的后台进程），取代 400ms 轮询，后台时提示不再丢。
+     */
+    private val displaySwitchCallbackHandler = Handler(Looper.getMainLooper()) { message ->
+        if (message.what == PadMouseUserService.MSG_DISPLAY_SWITCH_PUSH) {
+            handleDisplaySwitchMessage(message)
+            true
+        } else {
+            false
         }
     }
+    private val displaySwitchCallback = Messenger(displaySwitchCallbackHandler)
+
+    /** 切屏提示 overlay 单例：连续切屏时先移除上一次，避免叠字。 */
+    private var displaySwitchOverlayView: View? = null
+    private var displaySwitchOverlayWindowManager: WindowManager? = null
+    private val displaySwitchOverlayRemover = Runnable { removeDisplaySwitchOverlay() }
 
     /** 窗口级透明度动画；同时决定输入使用的 opacity。 */
     private var windowAlphaAnimator: ValueAnimator? = null
@@ -605,6 +621,7 @@ class MouseService : Service() {
         }
 
         handler.removeCallbacksAndMessages(null)
+        removeDisplaySwitchOverlay()
         removeOverlay()
         MouseRuntime.userServiceState = UserServiceState.DISCONNECTED
         serviceManager.removeListener(userServiceStateListener)
@@ -757,7 +774,7 @@ class MouseService : Service() {
         MouseRuntime.notifyChanged()
         handler.removeCallbacks(exclusiveStatusPoller)
         handler.postDelayed(exclusiveStatusPoller, EXCLUSIVE_POLL_MS)
-        startDisplaySwitchPolling()
+        registerDisplaySwitchCallback()
         refreshHapticsStatus()
         Log.i(
             TAG,
@@ -766,53 +783,113 @@ class MouseService : Service() {
         )
     }
 
-    // ---------------------------------------------------------------- 切屏 Toast 轮询
+    // ---------------------------------------------------------------- 切屏提示（UserService 回调）
 
-    /** 启动切屏事件轮询（幂等：先移除旧回调再 post，避免重复启动叠加）。 */
-    private fun startDisplaySwitchPolling() {
-        handler.removeCallbacks(displaySwitchEventPoller)
-        handler.postDelayed(displaySwitchEventPoller, DISPLAY_SWITCH_POLL_MS)
+    /** 注册切屏回调：重复调用覆盖旧回调（App 重启后可重新接上）。 */
+    private fun registerDisplaySwitchCallback() {
+        val binder = uhidBinder() ?: return
+        runCatching { binder.registerDisplaySwitchCallback(displaySwitchCallback) }
+            .onFailure { Log.w(TAG, "注册切屏回调失败", it) }
     }
 
-    private fun stopDisplaySwitchPolling() {
-        handler.removeCallbacks(displaySwitchEventPoller)
+    /** 注销切屏回调（幂等，Binder 断开时静默跳过）。 */
+    private fun unregisterDisplaySwitchCallback() {
+        val binder = uhidBinder() ?: return
+        runCatching { binder.unregisterDisplaySwitchCallback(displaySwitchCallback) }
+            .onFailure { Log.d(TAG, "注销切屏回调失败", it) }
     }
 
     /**
-     * 读取并消费 UserService 的切屏事件（"<result>|<uptimeMillis>|<detail>"）。
-     * 超过 5s 的旧事件直接丢弃：app 重启后不会把之前的切屏结果再弹一遍。
-     * Binder 断开 / 未连接时静默跳过（下一轮重试）。
+     * UserService 主动回调：arg1=result（1 副屏 / 0 主屏 / -1 失败），
+     * arg2=目标 displayId，data 带 index/total/detail。已在主线程 Handler 上执行。
      */
-    private fun pollDisplaySwitchEvent() {
-        val binder = uhidBinder() ?: return
-        val raw = runCatching { binder.consumeDisplaySwitchEvent() }.getOrNull()
-        if (raw.isNullOrEmpty()) return
-        val parts = raw.split('|', limit = 3)
-        if (parts.size < 2) return
-        val result = parts[0].trim().toIntOrNull() ?: return
-        val timestamp = parts[1].trim().toLongOrNull() ?: return
-        val detail = if (parts.size > 2) parts[2] else ""
-        if (SystemClock.uptimeMillis() - timestamp > DISPLAY_SWITCH_EVENT_MAX_AGE_MS) {
-            Log.d(TAG, "丢弃过期切屏事件: " + raw)
-            return
-        }
+    private fun handleDisplaySwitchMessage(message: Message) {
+        val result = message.arg1
+        val displayId = message.arg2
+        val data = message.data
+        val index = data?.getInt(PadMouseUserService.KEY_DISPLAY_INDEX) ?: 0
+        val total = data?.getInt(PadMouseUserService.KEY_DISPLAY_TOTAL) ?: 0
+        val detail = data?.getString(PadMouseUserService.KEY_DISPLAY_DETAIL).orEmpty()
         when (result) {
-            1 -> showDisplaySwitchToast(getString(R.string.cursor_display_secondary), Toast.LENGTH_SHORT)
-            0 -> showDisplaySwitchToast(getString(R.string.cursor_display_primary), Toast.LENGTH_SHORT)
+            1 -> {
+                val text = getString(R.string.cursor_display_secondary) +
+                    if (index > 0 && total > 0) " $index/$total" else ""
+                showDisplaySwitchOverlay(displayId, text)
+            }
+            0 -> Toast.makeText(this, R.string.cursor_display_primary, Toast.LENGTH_SHORT).show()
             // 与旧链路 MouseService.toggleCursorDisplay 的失败文案保持一致。
-            else -> showDisplaySwitchToast("未检测到副屏\n" + detail, Toast.LENGTH_LONG)
+            else -> Toast.makeText(this, "未检测到副屏\n" + detail, Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun showDisplaySwitchToast(text: String, duration: Int) {
-        handler.post { Toast.makeText(this, text, duration).show() }
+    /**
+     * 在目标屏顶部居中显示 1.5s 提示。
+     * 副屏不能用本进程的 WindowManager（会画到主屏），必须按 displayId 建 DisplayContext。
+     */
+    private fun showDisplaySwitchOverlay(displayId: Int, text: String) {
+        removeDisplaySwitchOverlay()
+        val display = getSystemService(DisplayManager::class.java)?.getDisplay(displayId)
+        if (display == null) {
+            Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val displayContext = createDisplayContext(display)
+        val displayWindowManager = displayContext.getSystemService(WindowManager::class.java)
+        if (displayWindowManager == null) {
+            Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val density = displayContext.resources.displayMetrics.density
+        val view = TextView(displayContext).apply {
+            this.text = text
+            setTextColor(0xFFFFFFFF.toInt())
+            textSize = 16f
+            gravity = Gravity.CENTER
+            val padH = (18 * density).roundToInt()
+            val padV = (9 * density).roundToInt()
+            setPadding(padH, padV, padH, padV)
+            background = GradientDrawable().apply {
+                cornerRadius = 22 * density
+                setColor(0xCC000000.toInt())
+            }
+        }
+        val params = WindowManager.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = (88 * density).roundToInt()
+        }
+        val added = runCatching { displayWindowManager.addView(view, params) }.isSuccess
+        if (!added) {
+            // 副屏不允许 overlay 时退回主屏 Toast，至少还能看到结果。
+            Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+            return
+        }
+        displaySwitchOverlayView = view
+        displaySwitchOverlayWindowManager = displayWindowManager
+        handler.postDelayed(displaySwitchOverlayRemover, DISPLAY_SWITCH_OVERLAY_MS)
+    }
+
+    private fun removeDisplaySwitchOverlay() {
+        handler.removeCallbacks(displaySwitchOverlayRemover)
+        val view = displaySwitchOverlayView ?: return
+        val wm = displaySwitchOverlayWindowManager
+        displaySwitchOverlayView = null
+        displaySwitchOverlayWindowManager = null
+        if (wm != null) runCatching { wm.removeView(view) }
     }
 
     /** 本地映射兜底：回到旧链路（前台服务 + 通知 + 自绘光标/触摸注入）。 */
     private fun fallbackToLegacyEngine(reason: String) {
         Log.w(TAG, "UHID 本地映射不可用，回退旧链路: " + reason)
         localMappingStartPending = false
-        stopDisplaySwitchPolling()
+        unregisterDisplaySwitchCallback()
         if (localMappingRequested) {
             uhidBinder()?.let { binder -> runCatching { binder.stopLocalMapping() } }
             localMappingRequested = false
@@ -857,7 +934,7 @@ class MouseService : Service() {
         MouseRuntime.setStage(RunStage.RUNNING)
         handler.removeCallbacks(exclusiveStatusPoller)
         handler.postDelayed(exclusiveStatusPoller, EXCLUSIVE_POLL_MS)
-        startDisplaySwitchPolling()
+        registerDisplaySwitchCallback()
         MouseRuntime.notifyChanged()
     }
 
@@ -880,7 +957,8 @@ class MouseService : Service() {
     /** 停止本地映射（幂等）：停 Mapper/读取器并销毁 UHID 设备。 */
     private fun stopLocalMappingInternal() {
         localMappingStartPending = false
-        stopDisplaySwitchPolling()
+        unregisterDisplaySwitchCallback()
+        removeDisplaySwitchOverlay()
         if (!localMappingRequested) return
         localMappingRequested = false
         val binder = uhidBinder()
@@ -1908,9 +1986,8 @@ class MouseService : Service() {
         private const val MAX_REBIND_ATTEMPTS = 5
         private const val EXCLUSIVE_POLL_MS = 1_500L
 
-        /** 切屏事件轮询周期与事件最大存活时间（app 重启不弹旧 Toast）。 */
-        private const val DISPLAY_SWITCH_POLL_MS = 400L
-        private const val DISPLAY_SWITCH_EVENT_MAX_AGE_MS = 5_000L
+        /** 切屏提示 overlay 停留时长。 */
+        private const val DISPLAY_SWITCH_OVERLAY_MS = 1_500L
 
         /** 震动日志统一用 TAG=Vibrator，方便真机排查。 */
         private const val TAG_VIBRATE = "Vibrator"
