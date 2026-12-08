@@ -47,7 +47,7 @@
 
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- 一、环境状态 -->
+        <!-- 一、Environment Status -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -68,7 +68,7 @@
                     android:text="@string/env_card_title"
                     android:textAppearance="?attr/textAppearanceTitleMedium" />
 
-                <!-- 一键授权：Shizuku 代开悬浮窗与通知，全程不进系统设置 -->
+                <!-- 一键授权：Shizuku 代开Overlay与Notifications，全程不进系统Settings -->
                 <Button
                     android:id="@+id/button_grant_all"
                     android:layout_width="match_parent"
@@ -300,7 +300,7 @@
 
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- 二、运行开关 -->
+        <!-- 二、Run Control -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -395,7 +395,7 @@
 
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- 三、手柄 -->
+        <!-- 三、Gamepad -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -473,7 +473,7 @@
 
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- 四、设置 -->
+        <!-- 四、Settings -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -494,7 +494,7 @@
                     android:text="@string/settings_card_title"
                     android:textAppearance="?attr/textAppearanceTitleMedium" />
 
-                <!-- M12 输入模式：UHID 系统虚拟鼠标 / 触摸注入 -->
+                <!-- M12 Input Mode：UHID 系统虚拟鼠标 / 触摸注入 -->
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
