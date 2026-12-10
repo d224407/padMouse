@@ -823,6 +823,7 @@ class MouseService : Service() {
         val index = data?.getInt(PadMouseUserService.KEY_DISPLAY_INDEX) ?: 0
         val total = data?.getInt(PadMouseUserService.KEY_DISPLAY_TOTAL) ?: 0
         val detail = data?.getString(PadMouseUserService.KEY_DISPLAY_DETAIL).orEmpty()
+        Log.i(TAG, "收到切屏消息 result=$result index=$index total=$total")
         when (result) {
             1 -> {
                 val text = getString(R.string.cursor_display_secondary) +
@@ -876,7 +877,9 @@ class MouseService : Service() {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             y = (100 * density).roundToInt()
         }
-        val added = runCatching { windowManager.addView(view, params) }.isSuccess
+        val addResult = runCatching { windowManager.addView(view, params) }
+        val added = addResult.isSuccess
+        Log.i(TAG, "切屏提示 overlay addView success=$added err=${addResult.exceptionOrNull()}")
         if (!added) {
             // 极少数机型 overlay 被拦截时退回 Toast，至少还能看到结果。
             Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
