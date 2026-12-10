@@ -43,6 +43,9 @@ class ShizukuServiceManager(
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             bound = true
             service = binder?.let { IPadMouse.Stub.asInterface(it) }
+            // 后台化地基验证：连上 UserService 即自动起心跳探针（无需点「启动手柄鼠标」）。
+            runCatching { service?.startProbe() }
+                .onFailure { Log.w(TAG, "启动心跳探针失败", it) }
             notifyState(if (service != null) UserServiceState.READY else UserServiceState.FAILED)
         }
 

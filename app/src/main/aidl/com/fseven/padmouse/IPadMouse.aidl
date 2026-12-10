@@ -1,6 +1,7 @@
 // PadMouse UserService 对外接口：运行在 Shizuku shell 进程内，负责实际输入注入。
 package com.fseven.padmouse;
 
+import android.os.Messenger;
 import com.fseven.padmouse.IGamepadListener;
 
 interface IPadMouse {
@@ -62,6 +63,21 @@ interface IPadMouse {
      * 供 App 在切屏失败时直接弹给用户看（不需要连 adb）。
      */
     String displayDiagnostics();
+    /**
+     * 读取即清空。空串 = 无事件；否则 "<result>|<uptimeMillis>|<detail>"。
+     * result: 1 = 切到副屏，0 = 切回主屏，-1 = 失败（detail 为屏幕诊断文本）。
+     * 供 App 轮询后弹 Toast：UserService 在 shell 进程内无 UI，不能直接弹。
+     */
+    String consumeDisplaySwitchEvent();
+    /**
+     * 切屏回调：UserService 在 shell 进程内没有 UI，改用 Messenger 主动唤醒 App
+     * （Binder 回调可以唤醒被 MIUI GreezeManager 冻结的后台进程），由 App 弹提示。
+     * 回调消息：what=MSG_DISPLAY_SWITCH_PUSH(1)，arg1=result（1 副屏 / 0 主屏 / -1 失败），
+     * arg2=目标 displayId，data 里带 index（1-based）、total（非 0 屏数）、detail（诊断文本）。
+     * 重复 register 覆盖旧回调；send 失败（App 进程已死）自动清空。
+     */
+    void registerDisplaySwitchCallback(in Messenger callback);
+    void unregisterDisplaySwitchCallback(in Messenger callback);
     void destroyUhidMouse();
     // 相对位移（像素）；实现侧按 HID int8 上限 ±127 拆分多次上报。
     void uhidMouseMove(int dx, int dy);
@@ -79,4 +95,23 @@ interface IPadMouse {
     void rumbleStop(int effectId);
     // 空串 = 手柄震动可用；否则为「手柄震动不可用：<原因>」。
     String hapticsStatus();
+
+    // 后台化地基验证：UserService 心跳探针。
+    // startProbe 幂等（重复调用不叠加线程），每 5 秒打一行 logcat（tag=PadMouseProbe）
+    // 并更新进程内计数；readProbe 返回
+    // "pid=<pid> upMs=<毫秒> beats=<次数> lastBeatAt=<uptimeMillis>"。
+    void startProbe();
+    void stopProbe();
+    String readProbe();
+
+    // 进程内本地映射（Mapper 下沉）：读手柄 → 映射 → 注入全部在 UserService 进程完成，
+    // App 侧只下发配置与屏幕尺寸，不再经 Binder 回传手柄事件。
+    // config 为 k=v;... 编码串（空串 = 默认配置），未知 key 忽略。
+    // startLocalMapping 幂等：先停旧实例再按新配置重建；重复调用不会叠加线程。
+    void startLocalMapping(String config, int screenW, int screenH);
+    void stopLocalMapping();
+    void updateLocalMappingConfig(String config);
+    boolean isLocalMappingRunning();
+    // 运行状态摘要：running/screen/pid 等，供日志与诊断使用。
+    String localMappingStatus();
 }
